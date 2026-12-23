@@ -1,0 +1,622 @@
+//! 見つかった問題。静的な検査・コンパイル・テンプレートの規則を、由来を分けて同じ形にする。
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::index::{Environment, Index, Problem, Span, is_code, is_tabular};
+use crate::project::{AssetKind, Project, RelationKind};
+use crate::rules::{Action, Facts, Position, Profile, Rule, Severity};
+use crate::texlog::{Message, Topic};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Static,
+    /// 何回目のコンパイルか。
+    Compile(u64),
+    /// テンプレート（`id@版`）
+    Template(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Diagnostic {
+    /// 検査の名前、または規則の ID。
+    pub rule: String,
+    pub severity: Severity,
+    pub origin: Origin,
+    /// 推定なら偽。画面では「可能性があります」と書く。
+    pub certain: bool,
+    pub message: String,
+    pub detail: String,
+    pub file: Option<String>,
+    pub span: Option<Span>,
+    /// 0 から数えた行。位置がわからなければ `None`。
+    pub line: Option<usize>,
+}
+
+/// 文書のようす。規則の条件に使う。
+pub fn facts(project: &Project, engine: Option<&str>) -> Facts {
+    let mut facts = Facts { engine: engine.map(str::to_owned), ..Facts::default() };
+    for path in project.reachable() {
+        let (Some(index), Some(document)) = (project.index(&path), project.document(&path)) else {
+            continue;
+        };
+        if let Some(class) = index.class.as_ref().and_then(|class| class.required(0)) {
+            facts.class = Some(document.text()[class.span.clone()].trim().to_owned());
+        }
+        facts.packages.extend(index.packages.iter().map(|package| package.name.clone()));
+    }
+    facts
+}
+
+struct Check<'a> {
+    project: &'a Project,
+    found: Vec<Diagnostic>,
+}
+
+impl Check<'_> {
+    fn add(
+        &mut self,
+        rule: &str,
+        severity: Severity,
+        place: Option<(&str, Span)>,
+        message: impl Into<String>,
+    ) -> &mut Diagnostic {
+        let line = place
+            .as_ref()
+            .and_then(|(file, span)| Some(self.project.document(file)?.line_of(span.start)));
+        let (file, span) = place.map(|(file, span)| (file.to_owned(), span)).unzip();
+        self.found.push(Diagnostic {
+            rule: rule.to_owned(),
+            severity,
+            origin: Origin::Static,
+            certain: true,
+            message: message.into(),
+            detail: String::new(),
+            file,
+            span,
+            line,
+        });
+        self.found.last_mut().expect("いま入れたばかり")
+    }
+
+    fn rule(
+        &mut self,
+        rule: &Rule,
+        place: Option<(&str, Span)>,
+        message: impl Into<String>,
+    ) -> &mut Diagnostic {
+        let origin = Origin::Template(rule.package.clone());
+        let detail = rule.description.clone();
+        let severity = if rule.required { Severity::Error } else { Severity::Warning };
+        let found = self.add(&rule.id, severity, place, message);
+        found.origin = origin;
+        found.detail = detail;
+        found
+    }
+}
+
+/// コンパイルせずにわかる問題。
+pub fn check(project: &Project, profile: &Profile, facts: &Facts) -> Vec<Diagnostic> {
+    let mut check = Check { project, found: Vec::new() };
+    let mut paths = project.reachable();
+    let rooted = !paths.is_empty();
+    if !rooted {
+        paths = project.files.keys().cloned().collect();
+    }
+    for path in &paths {
+        syntax(&mut check, path);
+        files(&mut check, path);
+    }
+    labels(&mut check, &paths, rooted);
+    if rooted {
+        unused(&mut check, &paths);
+    }
+    template(&mut check, &paths, profile, facts);
+    let order: HashMap<&String, usize> = paths.iter().enumerate().map(|(n, p)| (p, n)).collect();
+    check.found.sort_by_key(|found| {
+        (
+            found.severity as u8,
+            found.file.as_ref().and_then(|file| order.get(file).copied()).unwrap_or(usize::MAX),
+            found.line.unwrap_or(usize::MAX),
+        )
+    });
+    check.found
+}
+
+fn syntax(check: &mut Check<'_>, path: &str) {
+    let Some(index) = check.project.index(path) else { return };
+    for problem in &index.problems {
+        let (rule, span, message) = match problem {
+            Problem::UnclosedBrace(span) => ("brace", span, "「{」が閉じていません".to_owned()),
+            Problem::ExtraBrace(span) => ("brace", span, "「}」が余分です".to_owned()),
+            Problem::UnclosedEnvironment { name, span } => {
+                ("environment", span, format!("{name} に対応する \\end がありません"))
+            }
+            Problem::ExtraEnd { name, span } => {
+                ("environment", span, format!("{name} に対応する \\begin がありません"))
+            }
+            Problem::UnclosedMath(span) => ("math", span, "数式が閉じていません".to_owned()),
+        };
+        check.add(rule, Severity::Error, Some((path, span.clone())), message);
+    }
+}
+
+fn files(check: &mut Check<'_>, path: &str) {
+    for relation in check.project.relations_of(path) {
+        if relation.target.is_some() {
+            continue;
+        }
+        let what = match relation.kind {
+            RelationKind::Image => "画像",
+            RelationKind::Code => "コードのファイル",
+            RelationKind::Bibliography => "文献のファイル",
+            _ => "ファイル",
+        };
+        let message = format!("{what}「{}」がありません", relation.written);
+        check.add("missing-file", Severity::Error, Some((path, relation.name_span)), message);
+    }
+}
+
+fn labels(check: &mut Check<'_>, paths: &[String], complete: bool) {
+    let mut known: BTreeMap<String, (String, Span)> = BTreeMap::new();
+    let mut cited: BTreeMap<String, ()> = BTreeMap::new();
+    let mut external = false;
+    for path in paths {
+        let Some(index) = check.project.index(path) else { continue };
+        for label in &index.labels {
+            if let Some((file, span)) = known.get(&label.name) {
+                let line = check.project.document(file).map_or(0, |d| d.line_of(span.start));
+                let message = format!("ラベル「{}」が2か所にあります", label.name);
+                check
+                    .add("label", Severity::Error, Some((path, label.name_span.clone())), message)
+                    .detail = format!("もう1つは {file} の {} 行目", line + 1);
+            } else {
+                known.insert(label.name.clone(), (path.clone(), label.name_span.clone()));
+            }
+        }
+        cited.extend(index.bib_items.iter().map(|item| (item.name.clone(), ())));
+        external |= index.inputs.iter().any(|i| i.name.contains("bib"));
+        // `lstlisting` の `label=…` は索引に出ない。
+        for name in listing_labels(check.project, path, &index) {
+            known.entry(name).or_insert((path.clone(), 0..0));
+        }
+    }
+    if !complete {
+        return;
+    }
+    for path in paths {
+        let Some(index) = check.project.index(path) else { continue };
+        for reference in &index.references {
+            if !known.contains_key(&reference.name) {
+                let message = format!("ラベル「{}」がありません", reference.name);
+                let place = (path.as_str(), reference.name_span.clone());
+                check.add("reference", Severity::Warning, Some(place), message);
+            }
+        }
+        for citation in &index.citations {
+            if !external && citation.name != "*" && !cited.contains_key(&citation.name) {
+                let message = format!("文献「{}」がありません", citation.name);
+                let place = (path.as_str(), citation.name_span.clone());
+                check.add("citation", Severity::Warning, Some(place), message);
+            }
+        }
+    }
+}
+
+fn listing_labels(project: &Project, path: &str, index: &Index) -> Vec<String> {
+    let Some(document) = project.document(path) else { return Vec::new() };
+    let options = index.inputs.iter().filter_map(|call| call.optional()).chain(
+        index
+            .environments
+            .iter()
+            .filter(|e| is_code(&e.name))
+            .flat_map(|e| e.arguments.iter().filter(|argument| argument.optional)),
+    );
+    options
+        .flat_map(|argument| document.text()[argument.span.clone()].split(','))
+        .filter_map(|option| option.trim().strip_prefix("label="))
+        .map(|name| name.trim_matches(['{', '}']).to_owned())
+        .collect()
+}
+
+fn unused(check: &mut Check<'_>, paths: &[String]) {
+    let used: Vec<String> = paths
+        .iter()
+        .flat_map(|path| check.project.relations_of(path))
+        .filter_map(|relation| relation.target)
+        .collect();
+    let root_pdf = check
+        .project
+        .root()
+        .map(|root| format!("{}.pdf", root.rsplit_once('.').map_or(root, |(stem, _)| stem)));
+    let mut idle: Vec<String> = check
+        .project
+        .assets
+        .iter()
+        .filter(|asset| asset.kind == AssetKind::Image && !used.contains(&asset.path))
+        .filter(|asset| Some(&asset.path) != root_pdf.as_ref())
+        .map(|asset| format!("画像「{}」は使われていません", asset.path))
+        .collect();
+    idle.extend(
+        check
+            .project
+            .files
+            .iter()
+            .filter(|(path, _)| !paths.contains(path))
+            .filter(|(path, _)| check.project.index(path).is_some_and(|i| i.class.is_none()))
+            .map(|(path, _)| format!("「{path}」は読み込まれていません")),
+    );
+    for message in idle {
+        check.add("unused-file", Severity::Info, None, message);
+    }
+}
+
+fn template(check: &mut Check<'_>, paths: &[String], profile: &Profile, facts: &Facts) {
+    let project = check.project;
+    let mut referred: Vec<String> = Vec::new();
+    for path in paths {
+        if let Some(index) = project.index(path) {
+            referred.extend(index.references.iter().map(|reference| reference.name.clone()));
+        }
+    }
+    for rule in profile.active(facts) {
+        match &rule.action {
+            Action::HeadingDepth { level } => {
+                for path in paths {
+                    let Some(index) = project.index(path) else { continue };
+                    for heading in index.headings.iter().filter(|h| h.level > *level) {
+                        let place = (path.as_str(), heading.span.clone());
+                        check.rule(rule, Some(place), "見出しの階層が深すぎます");
+                    }
+                }
+            }
+            Action::RequireSection { titles } => {
+                for title in titles {
+                    let found = paths.iter().any(|path| {
+                        let (Some(index), Some(document)) =
+                            (project.index(path), project.document(path))
+                        else {
+                            return false;
+                        };
+                        index
+                            .headings
+                            .iter()
+                            .any(|h| document.text()[h.title.clone()].trim() == title)
+                    });
+                    if !found {
+                        check.rule(rule, None, format!("「{title}」の節がありません"));
+                    }
+                }
+            }
+            Action::CaptionPosition { target, position } => {
+                for path in paths {
+                    captions(check, rule, path, target, *position);
+                }
+            }
+            Action::RequireReference { targets } => {
+                for path in paths {
+                    let Some(index) = project.index(path) else { continue };
+                    for label in &index.labels {
+                        let Some(target) = kind_of(project, &index, label.environment) else {
+                            continue;
+                        };
+                        if targets.iter().any(|t| t == target) && !referred.contains(&label.name) {
+                            let what = match target {
+                                "figure" => "図",
+                                "table" => "表",
+                                _ => "式",
+                            };
+                            let message =
+                                format!("{what}「{}」を本文で参照していません", label.name);
+                            check.rule(rule, Some((path, label.name_span.clone())), message);
+                        }
+                    }
+                }
+            }
+            Action::Punctuation { style } => {
+                crate::punctuation::diagnose(project, paths, *style, |place, message| {
+                    check.rule(rule, Some(place), message);
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// ラベルが付いているもの。
+fn kind_of(project: &Project, index: &Index, environment: Option<usize>) -> Option<&'static str> {
+    let syntax = project.syntax();
+    if index.ancestor(environment, |name| syntax.figures.iter().any(|f| f == name)).is_some() {
+        Some("figure")
+    } else if index.ancestor(environment, |name| syntax.tables.iter().any(|t| t == name)).is_some()
+    {
+        Some("table")
+    } else if index
+        .math
+        .iter()
+        .any(|math| math.environment.is_some() && math.environment == environment)
+    {
+        Some("equation")
+    } else {
+        None
+    }
+}
+
+fn captions(check: &mut Check<'_>, rule: &Rule, path: &str, target: &str, position: Position) {
+    let Some(index) = check.project.index(path) else { return };
+    let syntax = check.project.syntax();
+    let names = if target == "figure" { &syntax.figures } else { &syntax.tables };
+    for (number, environment) in index.environments.iter().enumerate() {
+        if !names.contains(&environment.name) {
+            continue;
+        }
+        let Some(content) = content_of(&index, environment) else { continue };
+        for caption in index.captions.iter().filter(|c| c.environment == Some(number)) {
+            let above = caption.span.start < content.start;
+            let wrong = match position {
+                Position::Above => !above,
+                Position::Below => above,
+            };
+            if wrong {
+                let what = if target == "figure" { "図" } else { "表" };
+                let place = if position == Position::Above { "上" } else { "下" };
+                check.rule(
+                    rule,
+                    Some((path, caption.span.clone())),
+                    format!("{what}の題は{place}に置きます"),
+                );
+            }
+        }
+    }
+}
+
+/// 図表の中身（画像・表・コード）の範囲。
+pub fn content_of(index: &Index, environment: &Environment) -> Option<Span> {
+    let inside =
+        |span: &Span| environment.body.start <= span.start && span.end <= environment.body.end;
+    let spans = index
+        .images
+        .iter()
+        .map(|call| &call.span)
+        .chain(index.inputs.iter().map(|call| &call.span))
+        .chain(
+            index
+                .environments
+                .iter()
+                .filter(|e| is_tabular(&e.name) || is_code(&e.name) || e.name == "tikzpicture")
+                .map(|e| &e.span),
+        )
+        .filter(|span| inside(span));
+    spans.fold(None, |whole: Option<Span>, span| {
+        Some(whole.map_or(span.clone(), |w| w.start.min(span.start)..w.end.max(span.end)))
+    })
+}
+
+/// コンパイルのメッセージを、文書の位置に結び付ける。
+pub fn from_log(project: &Project, messages: &[Message], run: u64) -> Vec<Diagnostic> {
+    let base = project.root().and_then(|r| r.rsplit_once('/')).map_or("", |(folder, _)| folder);
+    let mut found = Vec::new();
+    for message in messages {
+        // 元のエラーだけを出す。続きは詳細に入れる。
+        if message.follows.is_some() {
+            continue;
+        }
+        let file = message.file.as_deref().and_then(|name| {
+            let path = crate::project::join(base, name)?;
+            project.files.keys().find(|known| known.eq_ignore_ascii_case(&path)).cloned()
+        });
+        let document = file.as_deref().and_then(|file| project.document(file));
+        let line = message
+            .lines
+            .and_then(|(line, _)| line.checked_sub(1))
+            .filter(|line| document.is_some_and(|document| *line < document.line_count()));
+        let mut detail = message.text.clone();
+        for next in messages
+            .iter()
+            .filter(|m| m.follows.is_some_and(|f| std::ptr::eq(&messages[f], message)))
+        {
+            detail.push('\n');
+            detail.push_str(&next.text);
+        }
+        let quoted = || message.text.split(['`', '\'']).nth(1).unwrap_or_default().to_owned();
+        let (rule, text) = match message.topic {
+            Topic::Error => ("tex-error", translate(&message.text)),
+            Topic::Overfull if message.points < 1. => continue,
+            Topic::Overfull => {
+                let table = file
+                    .as_deref()
+                    .zip(message.lines)
+                    .and_then(|(file, lines)| table_at(project, file, lines, message.in_alignment));
+                let width =
+                    format!("右に {:.0} mm はみ出しています", (message.points * 0.351_46).max(1.));
+                match table {
+                    Some(true) => ("overfull-table", format!("表が{width}")),
+                    Some(false) => {
+                        ("overfull-table", format!("{width}（表が原因の可能性があります）"))
+                    }
+                    None => ("overfull", format!("行が{width}")),
+                }
+            }
+            Topic::UndefinedReference => {
+                ("tex-reference", format!("ラベル「{}」がありません", quoted()))
+            }
+            Topic::UndefinedCitation => {
+                ("tex-citation", format!("文献「{}」がありません", quoted()))
+            }
+            Topic::DuplicateLabel => {
+                ("tex-label", format!("ラベル「{}」が2か所にあります", quoted()))
+            }
+            Topic::MissingCharacter => {
+                ("tex-character", "フォントにない文字があり、PDF に出ていません".to_owned())
+            }
+            Topic::Warning => ("tex-warning", message.text.clone()),
+        };
+        let severity = match message.topic {
+            // 利用者の文書の外で出た注意は、直しようがないので控えめに扱う。
+            Topic::Warning if file.is_none() => Severity::Info,
+            _ => message.severity,
+        };
+        let span = document.zip(line).map(|(document, line)| document.line_range(line));
+        let next = Diagnostic {
+            rule: rule.to_owned(),
+            severity,
+            origin: Origin::Compile(run),
+            certain: true,
+            message: text,
+            detail,
+            file,
+            span,
+            line,
+        };
+        if !found.contains(&next) {
+            found.push(next);
+        }
+    }
+    found.sort_by_key(|d| (d.severity as u8, d.file.clone(), d.line.unwrap_or(usize::MAX)));
+    found
+}
+
+/// 表の中で起きたか。`Some(true)` は確か、`Some(false)` は可能性。
+fn table_at(
+    project: &Project,
+    file: &str,
+    (from, to): (usize, usize),
+    in_alignment: bool,
+) -> Option<bool> {
+    let document = project.document(file)?;
+    let index = project.index(file)?;
+    index
+        .environments
+        .iter()
+        .filter(|environment| is_tabular(&environment.name))
+        .filter_map(|environment| {
+            let first = document.line_of(environment.span.start) + 1;
+            let last = document.line_of(environment.span.end) + 1;
+            if from >= first && to <= last {
+                Some(in_alignment || (from, to) == (first, last))
+            } else if from <= last && first <= to {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .max()
+}
+
+/// よくあるエラーだけを日本語にする。元の文は詳細に残る。
+fn translate(text: &str) -> String {
+    let quoted = || text.split(['`', '\'']).nth(1).unwrap_or_default();
+    if let Some(command) = text.strip_prefix("Undefined control sequence ") {
+        format!("コマンド「{command}」が定義されていません")
+    } else if text.starts_with("Missing $ inserted") {
+        "数式の外で、数式だけの記号を使っています".to_owned()
+    } else if text.contains("Runaway argument") || text.starts_with("Paragraph ended before") {
+        "「}」が足りない可能性があります".to_owned()
+    } else if text.starts_with("Too many }'s") {
+        "「}」が余分です".to_owned()
+    } else if text.starts_with("Extra alignment tab") {
+        "表の列が、列指定より多くあります".to_owned()
+    } else if text.starts_with("Misplaced alignment tab") {
+        "「&」は表の外では「\\&」と書きます".to_owned()
+    } else if text.contains("Environment") && text.contains("undefined") {
+        format!(
+            "環境「{}」が定義されていません",
+            text.split_whitespace().skip_while(|w| *w != "Environment").nth(1).unwrap_or_default()
+        )
+    } else if text.contains("not found") && text.contains("File `") {
+        format!("ファイル「{}」がありません", quoted())
+    } else {
+        text.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::tests::Folder;
+    use crate::rules::parse_rules;
+    use crate::texlog;
+
+    fn rules_of(found: &[Diagnostic]) -> Vec<(&str, Option<usize>)> {
+        found.iter().map(|d| (d.rule.as_str(), d.line)).collect()
+    }
+
+    #[test]
+    fn static_checks() {
+        let folder = Folder::new(&[
+            (
+                "main.tex",
+                b"\\documentclass{article}\n\\begin{document}\n\\label{a}\\ref{b}\\cite{c}\n\\input{sub}\n\\includegraphics{none}\n\\textbf{x\n\\end{document}\n",
+            ),
+            ("sub.tex", b"\\label{a}\\ref{a}\n"),
+            ("idle.png", b""),
+        ]);
+        let project = Project::open(&folder.0).unwrap();
+        let found = check(&project, &Profile::default(), &Facts::default());
+        assert_eq!(
+            rules_of(&found),
+            [
+                ("missing-file", Some(4)),
+                ("brace", Some(5)),
+                ("label", Some(0)),
+                ("reference", Some(2)),
+                ("citation", Some(2)),
+                ("unused-file", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn template_rules_report_their_origin() {
+        let folder = Folder::new(&[(
+            "main.tex",
+            "\\documentclass{article}\n\\begin{document}\n\\begin{figure}\n\\caption{x}\\label{f}\n\\includegraphics{a.png}\n\\end{figure}\n\\paragraph{深い}\n\\end{document}\n".as_bytes(),
+        ), ("a.png", b"")]);
+        let project = Project::open(&folder.0).unwrap();
+        let mut issues = Vec::new();
+        let text = ["caption_position\"\ntarget = \"figure\"\nposition = \"below", "heading_depth\"\nlevel = 4\nrequired = true\nsource = \"", "require_reference\"\ntargets = [\"figure\"]\nsource = \"", "require_section\"\ntitles = [\"目的\"]\nsource = \""]
+            .iter()
+            .enumerate()
+            .map(|(n, body)| format!("[[rule]]\nid = \"r{n}\"\nbasis = \"confirmed\"\nstatus = \"verified\"\naction = \"{body}\"\n"))
+            .collect::<String>();
+        let mut rules = parse_rules(&text, "a", &mut issues);
+        assert_eq!(issues, []);
+        for rule in &mut rules {
+            rule.package = "t@1".into();
+        }
+        let found = check(&project, &Profile::merge(vec![rules]), &Facts::default());
+        assert_eq!(
+            rules_of(&found),
+            [("r1", Some(6)), ("r0", Some(3)), ("r2", Some(3)), ("r3", None)]
+        );
+        assert_eq!(found[0].origin, Origin::Template("t@1".into()));
+    }
+
+    #[test]
+    fn overfull_is_blamed_on_a_table_only_when_it_is_one() {
+        let folder = Folder::new(&[(
+            "main.tex",
+            b"\\documentclass{article}\n\\begin{document}\n\\begin{tabular}{ll}\na & b\n\\end{tabular}\n\ntext\n\\end{document}\n",
+        )]);
+        let project = Project::open(&folder.0).unwrap();
+        let log = "(./main.tex\nOverfull \\hbox (28.45pt too wide) in alignment at lines 3--5\n\nOverfull \\hbox (28.45pt too wide) in paragraph at lines 7--8\n\nOverfull \\hbox (28.45pt too wide) in paragraph at lines 3--6\n\nOverfull \\hbox (0.2pt too wide) in paragraph at lines 7--8\n";
+        let found = from_log(&project, &texlog::parse(log), 1);
+        let messages: Vec<_> = found.iter().map(|d| d.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "表が右に 10 mm はみ出しています",
+                "右に 10 mm はみ出しています（表が原因の可能性があります）",
+                "行が右に 10 mm はみ出しています",
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_position_stays_unknown() {
+        let folder = Folder::new(&[("main.tex", b"\\documentclass{article}\n")]);
+        let project = Project::open(&folder.0).unwrap();
+        let found = from_log(&project, &texlog::parse("./main.tex:99: Oops\n! Bad\n"), 1);
+        assert!(found.iter().all(|d| d.line.is_none() && d.span.is_none()));
+        assert_eq!(found.len(), 2);
+    }
+}

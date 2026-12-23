@@ -1,0 +1,842 @@
+//! 複数のファイルからなる文書。読み込みの関係、保存、名前の変更、履歴。
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::document::{Document, Edit, EditError};
+use crate::encoding::{self, Detected, Encoding};
+use crate::index::{Call, Index, Span, Syntax};
+
+/// 文書ごとの設定・履歴・中間ファイルを置くフォルダ。
+pub const DATA: &str = ".texeditor";
+const MAX_FILES: usize = 20_000;
+const MAX_TEXT: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub root: Option<String>,
+    /// `id@版`
+    pub template: Option<String>,
+    pub engine: Option<String>,
+    /// `comma`（，．）か `kuten`（、。）
+    pub punctuation: Option<String>,
+    /// 外部コマンドの実行を許したテンプレート。
+    pub shell_escape_for: Option<String>,
+    pub encodings: BTreeMap<String, String>,
+    /// 一覧で自動判定できない見出しのコマンドと階層。
+    pub headings: BTreeMap<String, u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AssetKind {
+    Image,
+    Code,
+    Style,
+    Bibliography,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asset {
+    pub path: String,
+    pub kind: AssetKind,
+    pub size: u64,
+}
+
+#[derive(Debug)]
+pub struct File {
+    pub document: Document,
+    index: Arc<Index>,
+    indexed: Option<u64>,
+    /// 読んだときの内容。ほかのアプリの変更に気づくため。
+    disk: [u8; 32],
+}
+
+#[derive(Debug)]
+pub struct Project {
+    pub folder: PathBuf,
+    pub settings: Settings,
+    pub files: BTreeMap<String, File>,
+    pub assets: Vec<Asset>,
+    /// 文字コードを決められなかったファイルと候補。
+    pub undecided: Vec<(String, Vec<Encoding>)>,
+    pub unreadable: Vec<String>,
+    syntax: Syntax,
+    group: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelationKind {
+    Tex,
+    Image,
+    Code,
+    Bibliography,
+    Style,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Relation {
+    pub from: String,
+    pub span: Span,
+    /// ソースに書いてあるとおりの名前と、その範囲。
+    pub written: String,
+    pub name_span: Span,
+    /// 見つかったファイル。
+    pub target: Option<String>,
+    pub kind: RelationKind,
+}
+
+#[derive(Debug)]
+pub enum SaveError {
+    Io(io::Error),
+    /// この文字コードで書けない文字がある。
+    Unencodable(char),
+    ChangedOnDisk,
+    Unknown,
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "保存できません（{error}）"),
+            Self::Unencodable(c) => {
+                write!(f, "「{c}」は、このファイルの文字コードで保存できません")
+            }
+            Self::ChangedOnDisk => write!(f, "ほかのアプリがこのファイルを変更しています"),
+            Self::Unknown => write!(f, "ファイルが見つかりません"),
+        }
+    }
+}
+
+impl From<io::Error> for SaveError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl Project {
+    /// フォルダか `.tex` を開く。
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let path = plain(&path.canonicalize()?);
+        let (folder, chosen) = if path.is_dir() {
+            (path, None)
+        } else {
+            let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+            (path.parent().unwrap_or(&path).to_owned(), name)
+        };
+        let settings = fs::read_to_string(folder.join(DATA).join("project.toml"))
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default();
+        let mut project = Self {
+            folder,
+            settings,
+            files: BTreeMap::new(),
+            assets: Vec::new(),
+            undecided: Vec::new(),
+            unreadable: Vec::new(),
+            syntax: Syntax::default(),
+            group: 1 << 32,
+        };
+        project.scan()?;
+        if project.settings.root.as_ref().is_none_or(|root| !project.files.contains_key(root)) {
+            project.settings.root = match (project.root_candidates().as_slice(), chosen) {
+                (candidates, Some(chosen)) if candidates.contains(&chosen) => Some(chosen),
+                ([only], _) => Some(only.clone()),
+                _ => None,
+            };
+        }
+        Ok(project)
+    }
+
+    /// フォルダを見直す。開いている本文はそのまま残す。
+    pub fn scan(&mut self) -> io::Result<()> {
+        let mut found = Vec::new();
+        walk(&self.folder, &self.folder, &mut found)?;
+        self.assets.clear();
+        self.undecided.clear();
+        self.unreadable.clear();
+        let mut seen = HashSet::new();
+        for (path, size) in found {
+            let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+            match extension.as_deref() {
+                Some("tex" | "ltx") => {
+                    seen.insert(path.clone());
+                    if !self.files.contains_key(&path) {
+                        if size > MAX_TEXT {
+                            self.unreadable.push(path);
+                        } else {
+                            self.load(&path, None)?;
+                        }
+                    }
+                }
+                _ => {
+                    let kind = kind_of(extension.as_deref().unwrap_or(""));
+                    self.assets.push(Asset { path, kind, size });
+                }
+            }
+        }
+        self.files.retain(|path, file| seen.contains(path) || file.document.is_modified());
+        Ok(())
+    }
+
+    /// 文字コードを指定して読む。指定がなければ、設定、自動判定の順。
+    pub fn load(&mut self, path: &str, chosen: Option<Encoding>) -> io::Result<()> {
+        let bytes = fs::read(self.folder.join(path))?;
+        let saved =
+            self.settings.encodings.get(path).and_then(|name| {
+                Encoding::ALL.into_iter().find(|encoding| encoding.name() == name)
+            });
+        let encoding = match chosen.or(saved) {
+            Some(encoding) => encoding,
+            None => match encoding::detect(&bytes) {
+                Detected::Certain(encoding) => encoding,
+                Detected::Ambiguous(candidates) => {
+                    self.undecided.push((path.to_owned(), candidates));
+                    return Ok(());
+                }
+                Detected::Unknown => {
+                    self.unreadable.push(path.to_owned());
+                    return Ok(());
+                }
+            },
+        };
+        let Some(text) = encoding.decode(&bytes) else {
+            self.unreadable.push(path.to_owned());
+            return Ok(());
+        };
+        if chosen.is_some() {
+            self.settings.encodings.insert(path.to_owned(), encoding.name().to_owned());
+            self.undecided.retain(|(undecided, _)| undecided != path);
+        }
+        let document = Document::new(text, encoding, self.syntax.verbatim.clone());
+        let index = Arc::new(Index::build(&document, &self.syntax));
+        let indexed = Some(document.revision());
+        self.files.insert(path.to_owned(), File { document, index, indexed, disk: digest(&bytes) });
+        Ok(())
+    }
+
+    pub fn syntax(&self) -> &Syntax {
+        &self.syntax
+    }
+
+    pub fn set_syntax(&mut self, mut syntax: Syntax) {
+        syntax.headings.extend(self.settings.headings.clone());
+        if self.syntax == syntax {
+            return;
+        }
+        self.syntax = syntax;
+        for file in self.files.values_mut() {
+            file.document.set_verbatim(self.syntax.verbatim.clone());
+            file.indexed = None;
+        }
+        self.refresh();
+    }
+
+    /// 変わったファイルの索引だけを作り直す。作り直した数を返す。
+    pub fn refresh(&mut self) -> usize {
+        let mut rebuilt = 0;
+        for file in self.files.values_mut() {
+            if file.indexed != Some(file.document.revision()) {
+                file.index = Arc::new(Index::build(&file.document, &self.syntax));
+                file.indexed = Some(file.document.revision());
+                rebuilt += 1;
+            }
+        }
+        rebuilt
+    }
+
+    pub fn index(&self, path: &str) -> Option<Arc<Index>> {
+        self.files.get(path).map(|file| file.index.clone())
+    }
+
+    pub fn document(&self, path: &str) -> Option<&Document> {
+        self.files.get(path).map(|file| &file.document)
+    }
+
+    pub fn document_mut(&mut self, path: &str) -> Option<&mut Document> {
+        self.files.get_mut(path).map(|file| &mut file.document)
+    }
+
+    // ---- ルート文書と読み込み ----
+
+    /// `\documentclass` を持ち、ほかから読み込まれていないファイル。
+    pub fn root_candidates(&self) -> Vec<String> {
+        let included: BTreeSet<_> = self
+            .files
+            .keys()
+            .flat_map(|path| self.relations_of(path))
+            .filter_map(|relation| relation.target)
+            .collect();
+        self.files
+            .iter()
+            .filter(|(path, file)| file.index.class.is_some() && !included.contains(*path))
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    pub fn root(&self) -> Option<&str> {
+        self.settings.root.as_deref()
+    }
+
+    /// 読み込みの起点になるフォルダ（ルート文書のあるところ）。
+    fn base(&self) -> &str {
+        self.root().and_then(|root| root.rsplit_once('/')).map_or("", |(folder, _)| folder)
+    }
+
+    pub fn relations_of(&self, path: &str) -> Vec<Relation> {
+        let Some(file) = self.files.get(path) else { return Vec::new() };
+        let text = file.document.text();
+        let index = &file.index;
+        let mut found = Vec::new();
+        let mut add = |call: &Call, argument: usize, kind: RelationKind, extensions: &[&str]| {
+            let Some(argument) = call.required(argument) else { return };
+            let mut start = argument.span.start;
+            for part in text[argument.span.clone()].split(',') {
+                let written = part.trim();
+                let lead = part.len() - part.trim_start().len();
+                if !written.is_empty() && !written.contains(['#', '\\']) {
+                    found.push(Relation {
+                        from: path.to_owned(),
+                        span: call.span.clone(),
+                        written: written.to_owned(),
+                        name_span: start + lead..start + lead + written.len(),
+                        target: self.resolve(written, extensions),
+                        kind,
+                    });
+                }
+                start += part.len() + 1;
+            }
+        };
+        for call in &index.inputs {
+            match call.name.as_str() {
+                "input" | "include" | "subfile" => {
+                    add(call, 0, RelationKind::Tex, &["", "tex"]);
+                }
+                "bibliography" => add(call, 0, RelationKind::Bibliography, &["", "bib"]),
+                "addbibresource" => add(call, 0, RelationKind::Bibliography, &["", "bib"]),
+                "inputminted" => add(call, 1, RelationKind::Code, &[""]),
+                _ => add(call, 0, RelationKind::Code, &[""]),
+            }
+        }
+        for call in &index.images {
+            add(call, 0, RelationKind::Image, &["", "pdf", "png", "jpg", "jpeg", "eps"]);
+        }
+        for package in &index.packages {
+            if let Some(target) = self.resolve(&package.name, &["sty"]) {
+                found.push(Relation {
+                    from: path.to_owned(),
+                    span: package.span.clone(),
+                    written: package.name.clone(),
+                    name_span: package.name_span.clone(),
+                    target: Some(target),
+                    kind: RelationKind::Style,
+                });
+            }
+        }
+        found
+    }
+
+    /// ソースに書かれた名前から、プロジェクト内のファイルを探す。
+    fn resolve(&self, written: &str, extensions: &[&str]) -> Option<String> {
+        let mut folders = vec![self.base().to_owned()];
+        folders.extend(self.graphics_paths());
+        for folder in &folders {
+            for extension in extensions {
+                let name = if extension.is_empty() {
+                    written.to_owned()
+                } else {
+                    format!("{written}.{extension}")
+                };
+                let Some(path) = join(folder, &name) else { continue };
+                // Windows のファイル名は大文字と小文字を区別しない。
+                let same = |known: &str| known.eq_ignore_ascii_case(&path);
+                if let Some(known) = self.files.keys().find(|known| same(known)) {
+                    return Some(known.clone());
+                }
+                if let Some(asset) = self.assets.iter().find(|asset| same(&asset.path)) {
+                    return Some(asset.path.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn graphics_paths(&self) -> Vec<String> {
+        let Some(file) = self.root().and_then(|root| self.files.get(root)) else {
+            return Vec::new();
+        };
+        let text = file.document.text();
+        file.index
+            .settings
+            .iter()
+            .filter(|call| call.name == "graphicspath")
+            .filter_map(|call| call.required(0))
+            .flat_map(|argument| text[argument.span.clone()].split(['{', '}']))
+            .filter(|folder| !folder.trim().is_empty())
+            .filter_map(|folder| join(self.base(), folder.trim()))
+            .collect()
+    }
+
+    /// ルート文書から読み込まれる順の `.tex`。
+    pub fn reachable(&self) -> Vec<String> {
+        let mut order = Vec::new();
+        if let Some(root) = self.root() {
+            self.visit(root, &mut order);
+        }
+        order
+    }
+
+    fn visit(&self, path: &str, order: &mut Vec<String>) {
+        if order.iter().any(|known| known == path) || !self.files.contains_key(path) {
+            return;
+        }
+        order.push(path.to_owned());
+        for relation in self.relations_of(path) {
+            if let (RelationKind::Tex, Some(target)) = (relation.kind, &relation.target) {
+                self.visit(target, order);
+            }
+        }
+    }
+
+    /// ファイルの名前を変えたときに直す参照。
+    pub fn rename_edits(&self, old: &str, new: &str) -> BTreeMap<String, Vec<Edit>> {
+        let base = self.base();
+        let mut edits: BTreeMap<String, Vec<Edit>> = BTreeMap::new();
+        for path in self.files.keys() {
+            for relation in self.relations_of(path) {
+                if relation.target.as_deref() != Some(old) {
+                    continue;
+                }
+                let mut name = relative(base, new);
+                // 拡張子を省いて書いてあれば、省いたままにする。
+                let short = Path::new(&relation.written).extension().is_none()
+                    || relation.kind == RelationKind::Style;
+                if short && let Some((stem, _)) = name.rsplit_once('.') {
+                    name = stem.to_owned();
+                }
+                edits.entry(path.clone()).or_default().push(Edit::new(relation.name_span, name));
+            }
+        }
+        edits
+    }
+
+    /// ファイルを動かし、参照を直す。元の場所に戻すのは取り消しではなく、もう一度この操作で行う。
+    pub fn rename(&mut self, old: &str, new: &str) -> Result<(), SaveError> {
+        let new = join("", new).ok_or(SaveError::Unknown)?;
+        let (from, to) = (self.folder.join(old), self.folder.join(&new));
+        if !from.exists() || to.exists() {
+            return Err(SaveError::Unknown);
+        }
+        let edits = self.rename_edits(old, &new);
+        if let Some(folder) = to.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::rename(&from, &to)?;
+        if let Some(file) = self.files.remove(old) {
+            self.files.insert(new.clone(), file);
+        }
+        if self.root() == Some(old) {
+            self.settings.root = Some(new.clone());
+        }
+        let edits = edits
+            .into_iter()
+            .map(|(path, edits)| (if path == old { new.clone() } else { path }, edits))
+            .collect();
+        self.apply(edits, "ファイル名の変更").map_err(|_| SaveError::Unknown)?;
+        self.scan()?;
+        Ok(())
+    }
+
+    // ---- 編集と保存 ----
+
+    /// 複数のファイルをまとめて変える。1つでもできなければ、何も変えない。
+    pub fn apply(
+        &mut self,
+        edits: BTreeMap<String, Vec<Edit>>,
+        label: &str,
+    ) -> Result<(), EditError> {
+        self.group += 1;
+        for (path, edits) in &edits {
+            let file = self.files.get(path).ok_or(EditError::BadRange)?;
+            file.document.preview(edits, 0..file.document.text().len())?;
+        }
+        for (path, edits) in edits {
+            if let Some(file) = self.files.get_mut(&path) {
+                file.document.apply_group(edits, label, self.group, false)?;
+            }
+        }
+        self.refresh();
+        Ok(())
+    }
+
+    /// `path` の直前の変更を戻す。同時に変えたほかのファイルも戻す。
+    pub fn undo(&mut self, path: &str) -> Option<usize> {
+        let group = self.document(path)?.undo_group()?;
+        self.step(path, group, Document::undo_group, Document::undo)
+    }
+
+    pub fn redo(&mut self, path: &str) -> Option<usize> {
+        let group = self.document(path)?.redo_group()?;
+        self.step(path, group, Document::redo_group, Document::redo)
+    }
+
+    fn step(
+        &mut self,
+        path: &str,
+        group: u64,
+        next: impl Fn(&Document) -> Option<u64>,
+        step: impl Fn(&mut Document) -> Option<usize>,
+    ) -> Option<usize> {
+        let shared = group > 1 << 32;
+        let mut place = None;
+        for (name, file) in &mut self.files {
+            let mine = name == path;
+            if (mine || shared) && next(&file.document) == Some(group) {
+                let at = step(&mut file.document);
+                if mine {
+                    place = at;
+                }
+            }
+        }
+        self.refresh();
+        place
+    }
+
+    pub fn modified(&self) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|(_, file)| file.document.is_modified())
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    pub fn save(&mut self, path: &str, force: bool) -> Result<(), SaveError> {
+        let target = self.folder.join(path);
+        let file = self.files.get_mut(path).ok_or(SaveError::Unknown)?;
+        let bytes = file.document.to_bytes().map_err(SaveError::Unencodable)?;
+        if !force && fs::read(&target).is_ok_and(|current| digest(&current) != file.disk) {
+            return Err(SaveError::ChangedOnDisk);
+        }
+        write_whole(&target, &bytes)?;
+        file.disk = digest(&bytes);
+        file.document.mark_saved();
+        Ok(())
+    }
+
+    pub fn save_settings(&self) -> io::Result<()> {
+        let folder = self.folder.join(DATA);
+        fs::create_dir_all(&folder)?;
+        let text = toml::to_string(&self.settings).map_err(io::Error::other)?;
+        write_whole(&folder.join("project.toml"), text.as_bytes())
+    }
+
+    // ---- 履歴 ----
+
+    /// 変換の前後を残す。
+    pub fn record(&self, label: &str, time: u64, before: &[(String, Vec<u8>)]) -> io::Result<()> {
+        let folder = self.folder.join(DATA).join("history");
+        fs::create_dir_all(folder.join("objects"))?;
+        let store = |bytes: &[u8]| -> io::Result<String> {
+            let name = hex(&digest(bytes));
+            let path = folder.join("objects").join(&name);
+            if !path.exists() {
+                write_whole(&path, bytes)?;
+            }
+            Ok(name)
+        };
+        let mut files = Vec::new();
+        for (path, old) in before {
+            let Some(Ok(new)) = self.document(path).map(Document::to_bytes) else { continue };
+            files.push(HistoryFile {
+                path: path.clone(),
+                before: store(old)?,
+                after: store(&new)?,
+            });
+        }
+        let mut history = self.history();
+        history.entry.push(HistoryEntry { time, label: label.to_owned(), file: files });
+        let text = toml::to_string(&history).map_err(io::Error::other)?;
+        write_whole(&folder.join("index.toml"), text.as_bytes())
+    }
+
+    pub fn history(&self) -> History {
+        fs::read_to_string(self.folder.join(DATA).join("history").join("index.toml"))
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// 履歴の前の内容に戻す。戻した操作も取り消せる。
+    pub fn restore(&mut self, entry: &HistoryEntry) -> io::Result<()> {
+        let objects = self.folder.join(DATA).join("history").join("objects");
+        let mut edits = BTreeMap::new();
+        for file in &entry.file {
+            if file.before.len() != 64 || !file.before.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(io::Error::other("履歴が壊れています"));
+            }
+            let bytes = fs::read(objects.join(&file.before))?;
+            let Some(document) = self.document(&file.path) else { continue };
+            let text = document
+                .encoding()
+                .decode(&bytes)
+                .ok_or_else(|| io::Error::other("履歴の文字コードが違います"))?;
+            edits.insert(file.path.clone(), vec![Edit::new(0..document.text().len(), text)]);
+        }
+        self.apply(edits, &format!("「{}」の前に戻す", entry.label)).map_err(io::Error::other)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct History {
+    pub entry: Vec<HistoryEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub time: u64,
+    pub label: String,
+    #[serde(default)]
+    pub file: Vec<HistoryFile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryFile {
+    pub path: String,
+    pub before: String,
+    pub after: String,
+}
+
+fn walk(root: &Path, folder: &Path, found: &mut Vec<(String, u64)>) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        // リンクはたどらない（外へ出たり、輪になったりするため）。
+        if kind.is_dir() {
+            walk(root, &entry.path(), found)?;
+        } else if kind.is_file() {
+            if found.len() >= MAX_FILES {
+                return Err(io::Error::other("ファイルが多すぎます"));
+            }
+            if let Ok(path) = entry.path().strip_prefix(root) {
+                found.push((slashes(path), entry.metadata()?.len()));
+            }
+        }
+    }
+    found.sort();
+    Ok(())
+}
+
+fn kind_of(extension: &str) -> AssetKind {
+    match extension {
+        "png" | "jpg" | "jpeg" | "pdf" | "eps" | "svg" | "bmp" | "gif" => AssetKind::Image,
+        "sty" | "cls" | "def" | "clo" => AssetKind::Style,
+        "bib" | "bst" | "bbx" | "cbx" => AssetKind::Bibliography,
+        "c" | "h" | "cpp" | "hpp" | "cc" | "java" | "py" | "sql" | "rs" | "js" | "ts" | "cs"
+        | "go" | "rb" | "m" | "r" | "sh" | "txt" | "v" | "vhd" => AssetKind::Code,
+        _ => AssetKind::Other,
+    }
+}
+
+pub fn slashes(path: &Path) -> String {
+    path.components()
+        .filter_map(|part| match part {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `folder` からの相対の名前を、プロジェクトからの名前にする。外へ出るものは `None`。
+pub fn join(folder: &str, name: &str) -> Option<String> {
+    let name = name.replace('\\', "/");
+    if name.starts_with('/') || name.contains(':') {
+        return None;
+    }
+    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
+    for part in name.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// `base` から見た名前。
+fn relative(base: &str, path: &str) -> String {
+    let from: Vec<&str> = base.split('/').filter(|part| !part.is_empty()).collect();
+    let to: Vec<&str> = path.split('/').collect();
+    let same = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut parts = vec![".."; from.len() - same];
+    parts.extend(&to[same..]);
+    parts.join("/")
+}
+
+/// `\\?\` を外す。TeX の各プログラムが受け付けないため。
+pub fn plain(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => path.to_owned(),
+    }
+}
+
+pub fn digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// 途中で止まっても元のファイルが壊れないように、別名で書いてから置き換える。
+pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".tmp-texeditor");
+    let temporary = path.with_file_name(name);
+    fs::write(&temporary, bytes)?;
+    fs::rename(&temporary, path).inspect_err(|_| {
+        let _ = fs::remove_file(&temporary);
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// 終わると消える作業フォルダ。
+    pub(crate) struct Folder(pub PathBuf);
+
+    impl Folder {
+        pub(crate) fn new(files: &[(&str, &[u8])]) -> Self {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
+            let folder =
+                std::env::temp_dir().join(format!("te-core-{}-{number}", std::process::id()));
+            for (path, bytes) in files {
+                let path = folder.join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+            Self(folder)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const MAIN: &[u8] = b"\\documentclass{article}\r\n\\begin{document}\r\n\\input{part/a}\r\n\\includegraphics{figure/x}\r\n\\end{document}\r\n";
+
+    fn sample() -> Folder {
+        Folder::new(&[
+            ("main.tex", MAIN),
+            ("part/a.tex", b"\\section{A}\r\n\\includegraphics{figure/x.png}\\input{none}\r\n"),
+            ("figure/x.png", b"png"),
+            ("figure/y.png", b"png"),
+        ])
+    }
+
+    #[test]
+    fn finds_the_root_and_relations() {
+        let folder = sample();
+        let project = Project::open(&folder.0).unwrap();
+        assert_eq!(project.root(), Some("main.tex"));
+        assert_eq!(project.reachable(), ["main.tex", "part/a.tex"]);
+        let relations = project.relations_of("part/a.tex");
+        assert_eq!(relations.len(), 2);
+        assert!(relations.iter().any(|r| r.written == "none" && r.target.is_none()));
+        assert_eq!(project.relations_of("main.tex")[1].target.as_deref(), Some("figure/x.png"));
+    }
+
+    #[test]
+    fn rename_updates_references_and_undoes_together() {
+        let folder = sample();
+        let mut project = Project::open(&folder.0).unwrap();
+        project.rename("figure/x.png", "img/z.png").unwrap();
+        assert!(project.document("main.tex").unwrap().text().contains("{img/z}"));
+        assert!(project.document("part/a.tex").unwrap().text().contains("{img/z.png}"));
+        assert!(folder.0.join("img/z.png").exists());
+        project.undo("main.tex");
+        assert!(
+            project.modified().is_empty()
+                || project.document("part/a.tex").unwrap().text().contains("figure/x.png")
+        );
+        assert!(matches!(project.rename("figure/y.png", "../out.png"), Err(SaveError::Unknown)));
+    }
+
+    #[test]
+    fn saving_keeps_encoding_and_notices_other_writers() {
+        let text =
+            "\\documentclass{jarticle}\r\n\\begin{document}\r\n目的を書く．\r\n\\end{document}\r\n";
+        let bytes = Encoding::ShiftJis.encode(text).unwrap();
+        let folder = Folder::new(&[("a.tex", &bytes)]);
+        let mut project = Project::open(&folder.0).unwrap();
+        let document = project.document_mut("a.tex").unwrap();
+        let at = document.text().find("を書く").unwrap();
+        document.apply(vec![Edit::insert(at, "地")], "x").unwrap();
+        project.save("a.tex", false).unwrap();
+        let saved = fs::read(folder.0.join("a.tex")).unwrap();
+        assert_eq!(saved, Encoding::ShiftJis.encode(&text.replace("目的", "目的地")).unwrap());
+
+        fs::write(folder.0.join("a.tex"), b"other").unwrap();
+        let document = project.document_mut("a.tex").unwrap();
+        document.apply(vec![Edit::insert(0, "%")], "x").unwrap();
+        assert!(matches!(project.save("a.tex", false), Err(SaveError::ChangedOnDisk)));
+        let document = project.document_mut("a.tex").unwrap();
+        document.apply(vec![Edit::insert(0, "😀")], "x").unwrap();
+        assert!(matches!(project.save("a.tex", true), Err(SaveError::Unencodable('😀'))));
+        assert_eq!(fs::read(folder.0.join("a.tex")).unwrap(), b"other");
+    }
+
+    #[test]
+    fn history_restores_the_text_before_a_change() {
+        let folder = sample();
+        let mut project = Project::open(&folder.0).unwrap();
+        let before = vec![("main.tex".to_owned(), MAIN.to_vec())];
+        let edits = [("main.tex".to_owned(), vec![Edit::insert(0, "% x\r\n")])].into();
+        project.apply(edits, "試し").unwrap();
+        project.record("試し", 1, &before).unwrap();
+        let entry = project.history().entry[0].clone();
+        project.restore(&entry).unwrap();
+        assert_eq!(project.document("main.tex").unwrap().to_bytes().unwrap(), MAIN);
+    }
+
+    #[test]
+    fn only_changed_files_are_indexed_again() {
+        let folder = sample();
+        let mut project = Project::open(&folder.0).unwrap();
+        assert_eq!(project.refresh(), 0);
+        project.document_mut("main.tex").unwrap().type_text(Edit::insert(0, "%")).unwrap();
+        assert_eq!(project.refresh(), 1);
+    }
+
+    #[test]
+    fn names_never_leave_the_folder() {
+        assert_eq!(join("a/b", "../c").as_deref(), Some("a/c"));
+        assert_eq!(join("a", "../../c"), None);
+        assert_eq!(join("", "C:/x"), None);
+        assert_eq!(join("", "/x"), None);
+        assert_eq!(relative("doc", "img/z.png"), "../img/z.png");
+    }
+}
