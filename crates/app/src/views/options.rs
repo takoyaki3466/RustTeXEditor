@@ -79,7 +79,7 @@ impl Root {
             )
             .into_any_element(),
         );
-        let sizes = [13., 15., 17., 20.].into_iter().zip(["小", "標準", "大", "特大"]).enumerate();
+        let sizes = [12., 14., 17., 20.].into_iter().zip(["小", "標準", "大", "特大"]).enumerate();
         let sizes = sizes.map(|(number, (size, name))| {
             segment(("size", number), name, (settings.font_size - size).abs() < 0.9, &theme)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -167,7 +167,11 @@ impl Root {
             ))
         });
         rows.push(
-            self.option("使う TeX", segments(&theme).flex_wrap().children(choices))
+            div()
+                .px(px(12.))
+                .py(px(4.))
+                .child("使う TeX")
+                .child(div().pt(px(6.)).flex().child(segments(&theme).children(choices)))
                 .into_any_element(),
         );
         if model.needs_programs() {
@@ -224,11 +228,16 @@ impl Root {
                 let files =
                     entry.file.iter().map(|file| file.path.clone()).collect::<Vec<_>>().join("、");
                 rows.push(
-                    row(("history", number), format!("{}の前に戻す", entry.label), files, &theme)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.restore(&entry, cx);
-                        }))
-                        .into_any_element(),
+                    row(
+                        ("history", number),
+                        format!("「{}」の前に戻す", entry.label),
+                        files,
+                        &theme,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.restore(&entry, cx);
+                    }))
+                    .into_any_element(),
                 );
             }
             if more {
@@ -268,7 +277,7 @@ impl Root {
             self.model.read(cx).project.as_ref().map(|project| project.restore_edits(entry));
         match edits {
             Some(Ok(edits)) if !edits.is_empty() => {
-                let title = format!("{}の前に戻す", entry.label);
+                let title = format!("「{}」の前に戻す", entry.label);
                 self.propose(super::changes::Proposal::new(title, edits), false, cx);
             }
             Some(Err(error)) => {

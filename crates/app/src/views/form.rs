@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
-use std::path::PathBuf;
+use std::path::Path;
 
 use gpui::{Context, Div, Entity, PathPromptOptions, Window, div, prelude::*, px};
 use te_core::code::{self, Language, Look, Style};
@@ -91,7 +91,8 @@ impl Form {
         self.fields.iter().find(|field| field.key == key).map_or(0, |field| match &field.control {
             Control::Choice(_, at) => *at,
             Control::Switch(on) => usize::from(*on),
-            _ => 0,
+            Control::List(_, at) => at.unwrap_or(0),
+            Control::Text(_) => 0,
         })
     }
 
@@ -103,6 +104,10 @@ impl Form {
     fn is_shown(&self, field: &Field) -> bool {
         let mode = self.choice("mode");
         match (self.task, field.key) {
+            // 選ぶものが1つなら、聞かない。
+            _ if matches!(&field.control, Control::Choice(options, _) if options.len() < 2) => {
+                false
+            }
             (Task::Url, "label") => mode == 1,
             (Task::Url, "key" | "title" | "author" | "visited") => mode == 2,
             (Task::Formula, "label") => mode >= 2,
@@ -248,12 +253,16 @@ impl Root {
                     target = known;
                 }
                 fields.push(Self::field("url", "URL", &value, "https://", window, cx));
-                fields.push(choice(
-                    "mode",
-                    "書き方",
-                    &["そのまま見せる", "文字にリンク", "参考文献", "普通の文字"],
-                    0,
-                ));
+                fields.push(Field {
+                    key: "mode",
+                    label: "書き方",
+                    control: Control::List(
+                        ["そのまま見せる", "文字にリンク", "参考文献", "普通の文字"]
+                            .map(str::to_owned)
+                            .to_vec(),
+                        Some(0),
+                    ),
+                });
                 // 句読点や括弧が URL の一部か、見ただけではわからないとき。
                 let endings: Vec<String> =
                     url::endings(&value).iter().map(|s| (*s).to_owned()).collect();
@@ -617,7 +626,7 @@ impl Root {
         .detach();
     }
 
-    pub fn add_file(&mut self, path: &PathBuf, cx: &mut Context<Self>) {
+    pub fn add_file(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Side::Form(form) = &self.side else { return };
         let name = if form.task == Task::Figure { "figure" } else { "code" };
         let added = self.model.update(cx, |model, cx| {
@@ -1088,9 +1097,9 @@ impl Root {
             let (Some(above), Some(below)) = (read(&above, start.0), read(&below, start.1)) else {
                 return Err("間隔は -100 から 100 の数で入れてください".into());
             };
+            let loaded = model.facts.packages.iter().any(|name| name == "caption");
             if old != Some((above, below)) {
-                edits.push(figure::set_spacing(text, index, at, (above, below), newline));
-                packages.push("caption".into());
+                edits.extend(figure::set_spacing(text, index, at, (above, below), loaded, newline));
             }
         }
         Ok(())

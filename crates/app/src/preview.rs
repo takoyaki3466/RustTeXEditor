@@ -25,6 +25,9 @@ struct Shown {
     width: u32,
 }
 
+/// ページの場所と、描き終わっていればその画像。
+type Placed = (Bounds<Pixels>, Option<Arc<RenderImage>>);
+
 pub struct Preview {
     model: Entity<Model>,
     /// 幅いっぱいを 1 とする。
@@ -192,7 +195,7 @@ impl Preview {
         bounds: Bounds<Pixels>,
         scale: f32,
         cx: &mut Context<Self>,
-    ) -> (Vec<(Bounds<Pixels>, Option<Arc<RenderImage>>)>, Option<Bounds<Pixels>>) {
+    ) -> (Vec<Placed>, Option<Bounds<Pixels>>) {
         let places = self.places(bounds, cx);
         self.shown.clone_from(&places);
         // 1つ前後のページも先に絵にしておく。

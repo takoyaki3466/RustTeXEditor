@@ -59,6 +59,15 @@ pub fn insert(
         Some(heading) => section(text, index, heading).end,
         None => index.body(text.len()).end,
     };
+    // 参考文献は、最後の節の後ろに置いたままにする。
+    let from = after.map_or(0, |heading| index.headings[heading].span.end);
+    let at = index
+        .environments
+        .iter()
+        .filter(|e| e.name == "thebibliography" && from <= e.span.start && e.span.end <= at)
+        .map(|e| line_start(text, e.span.start))
+        .min()
+        .unwrap_or(at);
     let lead = if text[..at].ends_with('\n') || at == 0 { "" } else { newline };
     Ok(Edit::insert(at, format!("{lead}\\{command}{{{}}}{newline}{newline}", title.trim())))
 }
@@ -156,6 +165,21 @@ mod tests {
         let index = Index::build(&document, &Syntax::default());
         document.apply(edits(TEXT, &index), "x").unwrap();
         document.text().to_owned()
+    }
+
+    #[test]
+    fn a_new_heading_goes_before_the_references() {
+        let text = "\\section{a}\n本文\n\n\\begin{thebibliography}{9}\n\\end{thebibliography}\n";
+        let document = crate::document::Document::new(
+            text.into(),
+            crate::encoding::Encoding::Utf8,
+            Default::default(),
+        );
+        let index = Index::build(&document, &Syntax::default());
+        for after in [Some(0), None] {
+            let edit = insert(text, &index, after, "section", "b", "\n").unwrap();
+            assert_eq!(edit.range.start, text.find("\\begin").unwrap());
+        }
     }
 
     #[test]

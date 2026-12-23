@@ -151,6 +151,12 @@ impl Root {
         let editor = cx.new(|cx| Editor::new(model.clone(), window, cx));
         let preview = cx.new(|cx| Preview::new(model.clone(), cx));
         window.focus(&editor.focus_handle(cx), cx);
+        if let Some(report) = std::env::var_os("TE_STARTUP_REPORT") {
+            // 1つ目の呼び出しは描く直前なので、その次で描き終わったと見なす。
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| _ = std::fs::write(report, "1"));
+            });
+        }
         let query = cx.new(|cx| TextInput::new("", cx));
         let typed = cx.observe(&query, |_, _, cx| cx.notify());
         let pasted = cx.subscribe(&editor, |this, _, PastedUrl(span), cx| {
@@ -1248,6 +1254,13 @@ impl Root {
 
     pub fn show_form(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
         self.new_form(task, window, cx);
+    }
+
+    pub fn show_menu(&mut self, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        match at {
+            Some(at) => self.source_menu(at, cx),
+            None => self.insert_menu(cx),
+        }
     }
 
     pub fn has_pasted_url(&self) -> bool {

@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use std::ops::Range;
+
 use crate::document::Edit;
 use crate::index::{Call, Environment, Index, Span, is_code};
 use crate::rules::{Action, Facts, Placement, Profile};
@@ -212,16 +214,40 @@ pub fn free_label(prefix: &str, name: &str, used: &[String]) -> String {
 
 // ---- 題との間隔 ----
 
-/// この図表だけの間隔（pt）。上は題の上、下は題の下。
+/// 題の上下の間隔（pt）。この図表の中で決めているときだけ返す。
 pub fn spacing(text: &str, index: &Index, environment: usize) -> Option<(f32, f32)> {
-    let call = local_setup(index, environment)?;
-    let list = options(&text[call.required(0)?.span.clone()]);
-    let get = |key: &str| {
-        list.iter()
-            .find(|(k, _)| k == key)
-            .and_then(|(_, v)| v.as_deref()?.strip_suffix("pt")?.trim().parse().ok())
-    };
-    Some((get("aboveskip").unwrap_or(10.), get("belowskip").unwrap_or(0.)))
+    if let Some(call) = local_setup(index, environment) {
+        let list = options(&text[call.required(0)?.span.clone()]);
+        let get = |key: &str| {
+            list.iter()
+                .find(|(k, _)| k == key)
+                .and_then(|(_, v)| v.as_deref()?.strip_suffix("pt")?.trim().parse().ok())
+        };
+        return Some((get("aboveskip").unwrap_or(10.), get("belowskip").unwrap_or(0.)));
+    }
+    let [above, below] = LENGTHS.map(|name| Some(local_length(text, index, environment, name)?.1));
+    (above.is_some() || below.is_some()).then(|| (above.unwrap_or(10.), below.unwrap_or(0.)))
+}
+
+const LENGTHS: [&str; 2] = ["abovecaptionskip", "belowcaptionskip"];
+
+/// 図表の中の `\setlength{\名前}{…}` の値の場所と、pt の値。
+fn local_length(
+    text: &str,
+    index: &Index,
+    environment: usize,
+    name: &str,
+) -> Option<(Range<usize>, f32)> {
+    let body = index.environments[environment].body.clone();
+    let head = format!("\\setlength{{\\{name}}}{{");
+    let start = body.start + text[body.clone()].find(&head)? + head.len();
+    let line = text[..start].rfind('\n').map_or(0, |at| at + 1);
+    if text[line..start].contains('%') {
+        return None;
+    }
+    let end = start + text[start..body.end].find('}')?;
+    let value = text[start..end].trim().strip_suffix("pt")?.trim().parse().ok()?;
+    Some((start..end, value))
 }
 
 fn local_setup(index: &Index, environment: usize) -> Option<&Call> {
@@ -232,13 +258,16 @@ fn local_setup(index: &Index, environment: usize) -> Option<&Call> {
 }
 
 /// 間隔を変える。文書全体の設定には触れず、この図表の中だけに書く。
+///
+/// caption パッケージは、読み込むだけで題の形が変わる。文書が使っていなければ、足さない。
 pub fn set_spacing(
     text: &str,
     index: &Index,
     environment: usize,
     (above, below): (f32, f32),
+    caption: bool,
     newline: &str,
-) -> Edit {
+) -> Vec<Edit> {
     let values = [("aboveskip", above), ("belowskip", below)];
     if let Some(argument) = local_setup(index, environment).and_then(|call| call.required(0)) {
         let mut list = options(&text[argument.span.clone()]);
@@ -254,11 +283,27 @@ pub fn set_spacing(
             .map(|(key, value)| value.map_or(key.clone(), |value| format!("{key}={value}")))
             .collect::<Vec<_>>()
             .join(",");
-        return Edit::new(argument.span.clone(), body);
+        return vec![Edit::new(argument.span.clone(), body)];
     }
     let start = index.environments[environment].body.start;
-    let body = values.map(|(key, value)| format!("{key}={}pt", number(value))).join(",");
-    Edit::insert(start, format!("{newline}  \\captionsetup{{{body}}}"))
+    if caption {
+        let body = values.map(|(key, value)| format!("{key}={}pt", number(value))).join(",");
+        return vec![Edit::insert(start, format!("{newline}  \\captionsetup{{{body}}}"))];
+    }
+    let mut added = String::new();
+    let mut edits = Vec::new();
+    for (name, value) in LENGTHS.into_iter().zip([above, below]) {
+        match local_length(text, index, environment, name) {
+            Some((span, _)) => edits.push(Edit::new(span, format!("{}pt", number(value)))),
+            None => {
+                added += &format!("{newline}  \\setlength{{\\{name}}}{{{}pt}}", number(value));
+            }
+        }
+    }
+    if !added.is_empty() {
+        edits.insert(0, Edit::insert(start, added));
+    }
+    edits
 }
 
 // ---- 置き方 ----
@@ -272,6 +317,13 @@ pub fn placements(
     for rule in profile.active(facts) {
         if let Action::PlaceFloat { method, option, package } = &rule.action {
             found.insert(*method, (option.clone(), package.clone()));
+        }
+    }
+    // テンプレートを使わない文書では、どの置き方も選べる。
+    if profile.active(facts).next().is_none() {
+        let extra = [(Placement::Fixed, "H", "float"), (Placement::Barrier, "htbp", "placeins")];
+        for (method, option, package) in extra {
+            found.insert(method, (option.to_owned(), Some(package.to_owned())));
         }
     }
     found
@@ -378,15 +430,30 @@ mod tests {
     }
 
     #[test]
+    fn spacing_needs_no_package() {
+        let text = "\\begin{figure}\n  \\caption{a}\n\\end{figure}\n";
+        let (mut document, index) = parse(text);
+        assert_eq!(spacing(text, &index, 0), None);
+        document.apply(set_spacing(text, &index, 0, (4., 0.), false, "\n"), "x").unwrap();
+        let once = document.text().to_owned();
+        assert!(once.contains("\\setlength{\\abovecaptionskip}{4pt}"), "{once}");
+        let (mut document, index) = parse(&once);
+        assert_eq!(spacing(&once, &index, 0), Some((4., 0.)));
+        document.apply(set_spacing(&once, &index, 0, (6., 1.), false, "\n"), "x").unwrap();
+        assert_eq!(document.text().matches("setlength").count(), 2);
+        assert!(document.text().contains("{6pt}") && document.text().contains("{1pt}"));
+    }
+
+    #[test]
     fn spacing_is_written_inside_the_figure() {
         let text = "\\begin{figure}[h]\n  \\caption{x}\n\\end{figure}\n";
         let (mut document, index) = parse(text);
-        document.apply(vec![set_spacing(text, &index, 0, (4., 2.5), "\n")], "x").unwrap();
+        document.apply(set_spacing(text, &index, 0, (4., 2.5), true, "\n"), "x").unwrap();
         let once = document.text().to_owned();
         assert!(once.contains("[h]\n  \\captionsetup{aboveskip=4pt,belowskip=2.5pt}\n  \\caption"));
         let (mut document, index) = parse(&once);
         assert_eq!(spacing(&once, &index, 0), Some((4., 2.5)));
-        document.apply(vec![set_spacing(&once, &index, 0, (6., 0.), "\n")], "x").unwrap();
+        document.apply(set_spacing(&once, &index, 0, (6., 0.), true, "\n"), "x").unwrap();
         assert!(document.text().contains("{aboveskip=6pt,belowskip=0pt}"));
         assert_eq!(document.text().matches("captionsetup").count(), 1);
     }

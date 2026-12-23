@@ -5,7 +5,8 @@ use std::rc::Rc;
 use gpui::{
     AnyView, App, Bounds, Context, Div, ElementId, Entity, FontWeight, HitboxBehavior, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, Role,
-    SharedString, Stateful, Styled, Toggled, Window, canvas, div, fill, point, prelude::*, px,
+    SharedString, Stateful, Styled, StyledText, Toggled, Window, canvas, div, fill, point,
+    prelude::*, px,
 };
 
 use crate::glass::surface;
@@ -261,6 +262,22 @@ pub fn slider(
         )
 }
 
+/// TeX を含む文字。日本語の書体が「¥」の形で描く「\」だけ、別の書体にする。
+#[derive(IntoElement)]
+pub struct Source(SharedString);
+
+pub fn source(text: impl Into<SharedString>) -> Source {
+    Source(text.into())
+}
+
+impl RenderOnce for Source {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let run = window.text_style().to_run(self.0.len());
+        let runs = crate::editor::backslashes(&self.0, vec![run]);
+        StyledText::new(self.0).with_runs(runs)
+    }
+}
+
 /// 1行の入力欄。
 pub fn input_box(input: &Entity<TextInput>, theme: &Theme, cx: &mut App) -> Div {
     input.update(cx, |input, _| input.set_colors(theme.sub, theme.accent));
@@ -298,7 +315,7 @@ pub fn row(
         .gap(px(12.))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .child(div().flex_1().min_w_0().child(label).when(!detail.is_empty(), |d| {
+        .child(div().flex_1().min_w_0().child(source(label)).when(!detail.is_empty(), |d| {
             d.child(div().text_color(theme.sub).text_size(px(12.)).child(detail))
         }))
         .child(icon(glyph::RIGHT, 10.).text_color(theme.sub))
@@ -326,7 +343,7 @@ pub fn segment(
         .cursor_pointer()
         .when(on, |d| d.bg(theme.accent).text_color(gpui::white()))
         .when(!on, |d| d.hover(move |style| style.bg(hover)))
-        .child(label)
+        .child(source(label))
 }
 
 pub fn segments(theme: &Theme) -> Div {

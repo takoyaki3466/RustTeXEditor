@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 利用者ごとに入れるインストーラー（管理者権限は要らない）。scripts/package.py が組み立てる。 -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!-- UpgradeCode は、古い版を見つけて置き換えるための番号。変えない。 -->
+  <Product Id="*" Name="RustTexEditor" Language="1041" Codepage="932"
+           Version="$(var.Version)" Manufacturer="takoyaki3466" UpgradeCode="4E6B0D0E-6C6B-4E43-9C1B-5B7A3E2F90D1">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Platform="x64"
+             SummaryCodepage="932" Description="RustTexEditor" />
+    <MajorUpgrade DowngradeErrorMessage="新しい版がすでに入っています。" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="app.ico" SourceFile="crates\app\assets\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="app.ico" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="Programs" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="RustTexEditor">
+            <Component Id="App" Guid="D2A7C6F3-58B1-4B0E-8E57-1F94C0B7A6E2" Win64="yes">
+              <File Id="Exe" Source="target\release\RustTexEditor.exe" />
+              <File Id="License" Source="LICENSE" Name="LICENSE.txt" />
+              <File Id="ThirdParty" Source="THIRD-PARTY.md" />
+              <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="RustTexEditor"
+                        Target="[INSTALLFOLDER]RustTexEditor.exe" WorkingDirectory="INSTALLFOLDER"
+                        Icon="app.ico" />
+              <RegistryValue Root="HKCU" Key="Software\RustTexEditor" Name="Installed"
+                             Type="integer" Value="1" KeyPath="yes" />
+              <RemoveFolder Id="RemoveApp" Directory="INSTALLFOLDER" On="uninstall" />
+              <RemoveFolder Id="RemovePrograms" Directory="Programs" On="uninstall" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <Feature Id="Main" Level="1">
+      <ComponentRef Id="App" />
+      <ComponentGroupRef Id="Templates" />
+    </Feature>
+
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <WixVariable Id="WixUIBannerBmp" Value="target\installer\banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="target\installer\dialog.bmp" />
+    <UIRef Id="WixUI_InstallDir" />
+    <UI>
+      <!-- 使用許諾の画面は出さない（LICENSE.txt を一緒に入れる）。 -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2">1</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2">1</Publish>
+    </UI>
+  </Product>
+</Wix>

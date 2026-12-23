@@ -11,7 +11,7 @@ use te_core::template::{self, Package, Report};
 
 use super::{Root, Side};
 use crate::model::now;
-use crate::widgets::{button, link, row, switch};
+use crate::widgets::{self, button, link, row, switch};
 
 /// 開いているテンプレート。
 pub struct Detail {
@@ -156,7 +156,9 @@ impl Root {
                 body.push(div().px(px(12.)).text_color(color).child(text).into_any_element());
             }
         }
-        if !package.rules.is_empty() {
+        if package.rules.is_empty() {
+            body.push(div().px(px(12.)).child("決まりはまだありません").into_any_element());
+        } else {
             body.push(heading("決まり"));
             for (number, rule) in package.rules.iter().enumerate() {
                 let on = rule.is_active();
@@ -181,7 +183,7 @@ impl Root {
                         .items_center()
                         .gap(px(16.))
                         .child(
-                            div().flex_1().min_w_0().child(name).child(
+                            div().flex_1().min_w_0().child(widgets::source(name)).child(
                                 div().text_color(theme.sub).text_size(px(12.)).child(source),
                             ),
                         )
@@ -430,6 +432,11 @@ impl Root {
         })
         .detach();
         cx.notify();
+    }
+
+    #[doc(hidden)]
+    pub fn has_packages(&self) -> bool {
+        !self.packages.is_empty()
     }
 
     #[doc(hidden)]

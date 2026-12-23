@@ -24,7 +24,9 @@ pub fn wrap(text: &str, columns: usize, breaks: &mut Vec<usize>) {
         let width = cells(c);
         if used + width > columns && at > start {
             // 英単語の途中なら、その前で折る。1段に収まらない語だけを途中で切る。
-            let to = if c.is_ascii_graphic() && word > start { word } else { at };
+            // 字下げの後ろで折ると、空の行が見えるだけになる。
+            let blank = text[start..word.max(start)].trim().is_empty();
+            let to = if c.is_ascii_graphic() && !blank { word } else { at };
             breaks.push(to);
             used = text[to..at].chars().map(cells).sum();
             start = to;
@@ -59,6 +61,7 @@ mod tests {
         assert_eq!(rows("目的を書", 5), ["目的", "を書"]);
         assert_eq!(rows("the quick brown", 10), ["the quick ", "brown"]);
         assert_eq!(rows("abcdefghijkl", 5), ["abcde", "fghij", "kl"]);
+        assert_eq!(rows("  abcdefgh", 6), ["  abcd", "efgh"]);
         assert_eq!(rows("", 5), [""]);
         assert_eq!(rows("図は\\fref{a}", 8), ["図は", "\\fref{a}"]);
     }

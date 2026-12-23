@@ -500,6 +500,7 @@ impl Element for TextElement {
             }
             None => vec![run],
         };
+        let runs = crate::editor::backslashes(&text, runs);
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line = window.text_system().shape_line(text, font_size, &runs, None);
         let x = |index| bounds.left() + line.x_for_index(index);

@@ -1,6 +1,6 @@
 //! 変更の確認、問題の詳しい説明と直し方、検索、コンパイルの記録。
 
-use gpui::{Context, Div, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, Div, Window, div, prelude::*, px};
 use te_core::diagnostics::{Diagnostic, Origin};
 use te_core::document::{self, Hunk};
 use te_core::fixes::Fix;
@@ -12,7 +12,7 @@ use super::form::Edits;
 use super::{Root, Side};
 use crate::editor::FONT;
 use crate::theme::alpha;
-use crate::widgets::{button, glyph, icon, input_box, link, row, segment, segments};
+use crate::widgets::{button, glyph, icon, input_box, link, row, segment, segments, source};
 
 /// 確認を待っている変更。
 pub struct Proposal {
@@ -122,7 +122,7 @@ impl Root {
                         .py(px(1.))
                         .when_some(back, |d, back| d.bg(back))
                         .child(div().flex_none().w(px(10.)).text_color(theme.sub).child(mark))
-                        .child(div().flex_1().min_w_0().child(SharedString::from(text.clone())))
+                        .child(div().flex_1().min_w_0().child(source(text.clone())))
                 });
                 blocks.push(
                     div()
@@ -240,11 +240,11 @@ impl Root {
                         .flex()
                         .gap(px(12.))
                         .child(icon(glyph::WARNING, 14.).mt(px(4.)).text_color(color))
-                        .child(div().flex_1().min_w_0().child(problem.message.clone())),
+                        .child(div().flex_1().min_w_0().child(source(problem.message.clone()))),
                 )
                 .children(detail.filter(|text| !text.is_empty()).map(|text| {
                     let raw = matches!(problem.origin, Origin::Compile { .. });
-                    div().px(px(12.)).when(raw, |d| d.font_family(FONT)).child(text)
+                    div().px(px(12.)).when(raw, |d| d.font_family(FONT)).child(source(text))
                 }))
                 .when(!fixes.is_empty(), |d| d.child(self.fix_list(fixes, cx)))
                 .child(
@@ -548,7 +548,7 @@ impl Root {
                 .px(px(12.))
                 .font_family(FONT)
                 .text_size(px(12.))
-                .child(SharedString::from(text)),
+                .child(source(text)),
         )
     }
 }

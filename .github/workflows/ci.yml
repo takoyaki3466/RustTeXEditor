@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 3 * * 1" # 依存の脆弱性は、コードを変えなくても見つかる
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install $env:RUST_VERSION --profile minimal --component clippy,rustfmt
+      - run: rustup default $env:RUST_VERSION
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'vendor/**') }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # 画面を操作する通し確認（tests/ui.rs）は、実際の画面が要るので手元で行う
+      - run: cargo test --workspace --lib --locked
+      # 原本は公開しないので、テンプレートの試験は「飛ばした」と表示して終わる
+      - run: cargo test -p te-core --test templates --locked -- --nocapture
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustTexEditor
+          path: |
+            target/release/RustTexEditor.exe
+            LICENSE
+            THIRD-PARTY.md
+            templates
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit

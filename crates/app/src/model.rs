@@ -258,6 +258,18 @@ impl Model {
             .keys()
             .filter_map(|path| Some((path.clone(), project.document(path)?.to_bytes().ok()?)))
             .collect();
+        let mut moves = Vec::new();
+        for (path, edits) in &edits {
+            let Some(document) = project.document(path) else { continue };
+            for edit in edits {
+                let (first, last) =
+                    (document.line_of(edit.range.start), document.line_of(edit.range.end));
+                let moved = edit.text.matches('\n').count() as isize - (last - first) as isize;
+                moves.push((path.clone(), first, moved));
+            }
+        }
+        // 後ろから動かせば、前の行の番号は変わらない。
+        moves.sort_by_key(|(_, line, _)| std::cmp::Reverse(*line));
         if let Err(error) = project.apply(edits, label) {
             log::error!("変更できない: {error}");
             self.say("ソースが変わったため、変更しませんでした", cx);
@@ -265,6 +277,9 @@ impl Model {
         }
         if let Err(error) = project.record(label, now(), &before) {
             log::error!("変更を記録できない: {error}");
+        }
+        for (path, line, moved) in moves {
+            self.shift(&path, line, moved);
         }
         self.before = self.built.as_ref().map(|built| (built.pdf.pages.len(), count));
         self.notice = None;
@@ -449,15 +464,15 @@ impl Model {
         }
         self.notice = None;
         let moved = document.line_count() as isize - before as isize;
-        self.shift(line, moved);
+        self.shift(&current, line, moved);
         self.later(cx);
         cx.notify();
     }
 
     /// コンパイルで見つけた場所を、行の増減に合わせて動かす。
-    fn shift(&mut self, line: usize, moved: isize) {
+    fn shift(&mut self, file: &str, line: usize, moved: isize) {
         for found in &mut self.compiled {
-            if found.file.as_ref() == Some(&self.current)
+            if found.file.as_deref() == Some(file)
                 && let Some(at) = found.line.as_mut().filter(|at| **at > line)
             {
                 *at = at.saturating_add_signed(moved);
@@ -468,7 +483,21 @@ impl Model {
     pub fn undo(&mut self, redo: bool, cx: &mut Context<Self>) -> Option<usize> {
         let current = self.current.clone();
         let project = self.project.as_mut()?;
+        let count = |project: &Project| {
+            let lines = |(path, file): (&String, &te_core::project::File)| {
+                (path.clone(), file.document.line_count() as isize)
+            };
+            project.files.iter().map(lines).collect::<Vec<_>>()
+        };
+        let before = count(project);
         let at = if redo { project.redo(&current) } else { project.undo(&current) }?;
+        let line = project.document(&current).map_or(0, |document| document.line_of(at));
+        let after = count(project);
+        for ((path, old), (_, new)) in before.into_iter().zip(after) {
+            // ほかのファイルは戻した場所がわからないので、先頭からずれたとみなす。
+            let line = if path == current { line } else { 0 };
+            self.shift(&path, line, new - old);
+        }
         self.later(cx);
         cx.notify();
         Some(at)
@@ -505,7 +534,9 @@ impl Model {
         let mut all: Vec<Diagnostic> =
             self.found
                 .iter()
-                .filter(|found| !(measured && found.rule == "overfull-table"))
+                .filter(|found| {
+                    found.rule != "overfull-table" || !(measured || self.is_measured(found))
+                })
                 .chain(self.compiled.iter().filter(|d| {
                     !self.found.iter().any(|f| f.message == d.message && f.file == d.file)
                 }))
@@ -514,6 +545,22 @@ impl Model {
                 .collect();
         all.sort_by_key(|found| found.severity as u8);
         all
+    }
+
+    /// 前の PDF を作ったとき、その表が実際にはみ出していたか。
+    fn is_measured(&self, found: &Diagnostic) -> bool {
+        let document =
+            self.project.as_ref().zip(found.file.as_ref()).and_then(|(p, f)| p.document(f));
+        let Some((document, span)) = document.zip(found.span.as_ref()) else { return false };
+        let length = document.text().len();
+        // 図表の題の行まで、少し広く見る。
+        let first = document.line_of(span.start.min(length)).saturating_sub(4);
+        let lines = first..=document.line_of(span.end.min(length)) + 2;
+        self.compiled.iter().any(|other| {
+            other.rule == found.rule
+                && other.file == found.file
+                && other.line.is_some_and(|line| lines.contains(&line))
+        })
     }
 
     /// 問題の直し方。本文が変わって場所がずれた問題には、出さない。

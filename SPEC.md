@@ -119,13 +119,13 @@ TexEditor/
 ## 成果物チェックリスト
 | 成果物 | 担当 | 確かめ方 | 済 |
 |---|---|---|---|
-| core と単体テスト | main | cargo test | |
-| app と通し確認 | main | tests/ui.rs、画面写真 | |
-| テンプレート3系統のパッケージ | main | 実際のコンパイルと目視 | |
-| 設定の保存・ショートカット・ライト／ダーク・ログ | main | 通し確認 | |
-| 外部テンプレートの入力検証（パスの脱出・巨大ファイル・未知の動作） | main | 単体テスト | |
-| README・LICENSE・THIRD-PARTY・.gitignore・CI | main | 目視、licenses.py | |
-| zip・msi | main | package.py | |
+| core と単体テスト | main | cargo test | 済 |
+| app と通し確認 | main | tests/ui.rs、画面写真 | 済 |
+| テンプレート3系統のパッケージ | main | 実際のコンパイルと目視 | 済 |
+| 設定の保存・ショートカット・ライト／ダーク・ログ | main | 通し確認 | 済 |
+| 外部テンプレートの入力検証（パスの脱出・巨大ファイル・未知の動作） | main | 単体テスト | 済 |
+| README・LICENSE・THIRD-PARTY・.gitignore・CI | main | 目視、licenses.py | 済 |
+| zip・msi | main | package.py | 済 |
 
 ## 独自の仮定
 - 名前は「RustTexEditor」、ライセンスは MIT（参照先に合わせた。改造した GPUI は Apache-2.0 のまま）。
@@ -135,8 +135,10 @@ TexEditor/
 - 参照先のうち、小窓・常駐・全体ショートカットは要件にないので入れない。
 
 ## 未決事項
-- 性能の目標値（実測後に決める）。
+- なし（性能は実測値を README に載せた）。
 
 ## 変更履歴
 - 2026-12-23 作成
 - 2026-12-24 「画面の規則」を追加した。画面の構成は3案から案1に決めた。仕様を承認
+- 2026-12-24 題の余白は、caption パッケージを使っていない文書では `\setlength` で書く（読み込むだけで題の形が変わるため）
+- 2026-12-24 `flate2` を直接の依存に加えた（SyncTeX の読み取り。GPUI がすでに使っているものと同じ版）

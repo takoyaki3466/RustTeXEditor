@@ -126,7 +126,11 @@ mod tests {
     #[test]
     fn round_trips_and_cleans() {
         let folder = std::env::temp_dir().join(format!("te-settings-{}", std::process::id()));
-        let paths = Paths { settings: folder.join("settings.toml"), log: folder.join("error.log") };
+        let paths = Paths {
+            settings: folder.join("settings.toml"),
+            log: folder.join("error.log"),
+            templates: folder.join("templates"),
+        };
         assert_eq!(paths.load(), Settings::default());
         let settings = Settings { glass: 55, theme: ThemeMode::Dark, ..Settings::default() };
         paths.save(&settings);

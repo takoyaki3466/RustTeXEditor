@@ -12,7 +12,7 @@ use super::form::Task;
 use super::{Root, Side};
 use crate::input::TextInput;
 use crate::theme::alpha;
-use crate::widgets::{button, input_box, link, segment, segments};
+use crate::widgets::{button, input_box, link, segment, segments, source};
 
 pub struct Grid {
     file: String,
@@ -257,7 +257,7 @@ impl Root {
                                 .cursor_pointer()
                                 .bg(if on { alpha(theme.accent, 0.20) } else { theme.ink(0.04) })
                                 .when(!on, |d| d.hover(move |style| style.bg(hover)))
-                                .child(div().min_w_0().truncate().child(text))
+                                .child(div().min_w_0().truncate().child(source(text)))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_cell(number, column, window, cx);
                                 })),

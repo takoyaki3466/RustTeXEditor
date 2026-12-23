@@ -165,6 +165,19 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     driver.key("escape", cx);
     assert_eq!(driver.screen(cx), "pdf");
 
+    // メニュー。
+    driver.with(cx, |root, _, cx| root.show_menu(None, cx));
+    driver.shot("04a-insert", cx).await;
+    driver.key("escape", cx);
+    driver.go("\\begin{tabular}{lrr}", cx);
+    pause(cx, 60).await;
+    driver.with(cx, |root, _, cx| {
+        root.show_menu(Some(gpui::point(gpui::px(500.), gpui::px(400.))), cx)
+    });
+    driver.shot("04b-context", cx).await;
+    driver.key("escape", cx);
+    assert_eq!(driver.screen(cx), "pdf");
+
     // 図を入れる。
     driver.go("\\section{結果}", cx);
     let fields = [("file", "figures/other.png"), ("caption", "ほかの例"), ("width", "50")];
@@ -211,6 +224,7 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     driver.form(Task::EditFloat, &fields, "13-float", cx).await;
     driver.accept(cx);
     let text = driver.text("report.tex", cx);
+    assert!(!driver.text("main.tex", cx).contains("{caption}"), "題の形が変わるパッケージを足した");
     assert!(text.contains("width=0.4\\linewidth") && text.contains("入力画像の例"), "{text}");
 
     // 表の編集。
@@ -305,6 +319,16 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     // テンプレート。
     driver.with(cx, |root, _, cx| root.show_templates(cx));
     driver.shot("23-templates", cx).await;
+    let bundled = driver.with(cx, |root, _, cx| {
+        let found = root.has_packages();
+        if found {
+            root.open_package(0, cx);
+        }
+        found
+    });
+    if bundled {
+        driver.shot("23a-bundled", cx).await;
+    }
     let source = folder.join("配布");
     driver.with(cx, |root, _, cx| root.import(source, cx));
     until("取り込みが終わる", 20, cx, |cx| driver.screen(cx) == "template").await;
@@ -335,6 +359,55 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     driver.shot("27-created", cx).await;
     let copied = std::fs::read(made.join("report.tex")).unwrap();
     assert_eq!(copied, std::fs::read(fixture().join("report.tex")).unwrap(), "原本と違う");
+}
+
+/// 長い文書で、1字を入れてから描き終わるまでと、調べ直しの時間を測る（`TE_MEASURE`）。
+async fn measure(driver: &Driver, folder: &Path, cx: &mut AsyncApp) {
+    let report = std::fs::read_to_string(fixture().join("report.tex")).unwrap();
+    let body: String = (0..100)
+        .map(|n| {
+            let part = report.split("\\begin{thebibliography}").next().unwrap();
+            ["eq:conv", "fig:sample", "tab:result", "tab:equipment"]
+                .into_iter()
+                .fold(part.to_owned(), |text, label| text.replace(label, &format!("{label}{n}")))
+        })
+        .collect();
+    let long = folder.join("長い文書");
+    std::fs::create_dir_all(&long).unwrap();
+    let head = "\\documentclass{article}\n\\begin{document}\n";
+    std::fs::write(long.join("main.tex"), format!("{head}{body}\\end{{document}}\n")).unwrap();
+    driver.model(cx, |model, cx| model.open(&long.join("main.tex"), cx));
+    until("長い文書が開く", 20, cx, |cx| {
+        driver.model(cx, |model, _| model.project.is_some())
+    })
+    .await;
+    let text = driver.text("main.tex", cx);
+    let (at, _) = text.match_indices("画像を分類").nth(50).unwrap();
+    driver.model(cx, |model, cx| model.show("main.tex", Some(at..at), cx));
+    pause(cx, 500).await;
+    let mut times = Vec::new();
+    for _ in 0..40 {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let start = Instant::now();
+        driver.key("a", cx);
+        driver.with(cx, move |_, window, _| {
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |_, _| _ = sender.send(start.elapsed()));
+            });
+        });
+        times.push(receiver.await.unwrap());
+        pause(cx, 30).await;
+    }
+    times.sort();
+    let start = Instant::now();
+    driver.model(cx, |model, _| model.check());
+    println!(
+        "{} 行：入力から表示まで 中央値 {:.1} ms、最大 {:.1} ms。調べ直し {:.1} ms",
+        text.lines().count(),
+        times[20].as_secs_f32() * 1000.,
+        times[39].as_secs_f32() * 1000.,
+        start.elapsed().as_secs_f32() * 1000.
+    );
 }
 
 fn fixture() -> PathBuf {
@@ -387,7 +460,11 @@ fn main() {
             let root = window.downcast::<Root>().expect("別の窓");
             let driver = Driver { root, model };
             let start = Instant::now();
-            scenario(&driver, &folder, tex, cx).await;
+            if std::env::var_os("TE_MEASURE").is_some() {
+                measure(&driver, &folder, cx).await;
+            } else {
+                scenario(&driver, &folder, tex, cx).await;
+            }
             println!("通し確認：成功（{:.1} 秒）", start.elapsed().as_secs_f32());
             let _ = std::fs::remove_dir_all(&folder);
             std::process::exit(0);

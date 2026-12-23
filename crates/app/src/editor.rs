@@ -1150,7 +1150,7 @@ impl Editor {
 }
 
 /// 「\\」のところだけ書体を替える。
-fn backslashes(text: &str, runs: Vec<TextRun>) -> Vec<TextRun> {
+pub fn backslashes(text: &str, runs: Vec<TextRun>) -> Vec<TextRun> {
     if !text.contains('\\') {
         return runs;
     }

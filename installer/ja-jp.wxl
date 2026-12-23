@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 標準の文が長くて途切れる所だけを置き換える。 -->
+<WixLocalization Culture="ja-jp" Codepage="932" xmlns="http://schemas.microsoft.com/wix/2006/localization">
+  <String Id="WelcomeDlgTitle" Overridable="yes">{\WixUI_Font_Bigger}[ProductName]</String>
+  <String Id="InstallDirDlgDescription" Overridable="yes">別の場所に入れるときは「変更」をクリックします。</String>
+</WixLocalization>
