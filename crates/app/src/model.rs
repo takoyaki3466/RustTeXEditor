@@ -112,6 +112,7 @@ impl Model {
     pub fn say(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.notice = Some(message.into());
         self.can_revert = false;
+        self.can_revert = false;
         cx.notify();
     }
 
@@ -136,6 +137,7 @@ impl Model {
                 self.compiled.clear();
                 self.built = None;
                 self.notice = None;
+                self.forget_change();
                 self.log.clear();
                 self.project = Some(project);
                 self.load_template();
@@ -365,6 +367,10 @@ impl Model {
         encoding: te_core::encoding::Encoding,
         cx: &mut Context<Self>,
     ) {
+        // この後で読み直すので、ほかのファイルの編集を先に保存する。
+        if !self.save(cx) {
+            return;
+        }
         let Some(project) = &mut self.project else { return };
         if let Err(error) = project.load(file, Some(encoding)) {
             log::error!("読み直せない: {error}");
@@ -463,10 +469,18 @@ impl Model {
             return;
         }
         self.notice = None;
+        self.before = None;
+        self.can_revert = false;
         let moved = document.line_count() as isize - before as isize;
         self.shift(&current, line, moved);
         self.later(cx);
         cx.notify();
+    }
+
+    /// 直前の変更だけを取り消せる状態を終える。ほかの編集の後に、別のものを取り消さないため。
+    fn forget_change(&mut self) {
+        self.before = None;
+        self.can_revert = false;
     }
 
     /// コンパイルで見つけた場所を、行の増減に合わせて動かす。
@@ -493,6 +507,7 @@ impl Model {
         let at = if redo { project.redo(&current) } else { project.undo(&current) }?;
         let line = project.document(&current).map_or(0, |document| document.line_of(at));
         let after = count(project);
+        self.forget_change();
         for ((path, old), (_, new)) in before.into_iter().zip(after) {
             // ほかのファイルは戻した場所がわからないので、先頭からずれたとみなす。
             let line = if path == current { line } else { 0 };

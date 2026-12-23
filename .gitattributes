@@ -1,3 +1,4 @@
 # 承認は中身のハッシュに結び付くので、改行を変えない
 templates/** -text
 crates/app/tests/fixture/** -text
+*.rs text eol=lf
