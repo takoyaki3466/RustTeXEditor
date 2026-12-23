@@ -9,4 +9,5 @@ pub mod lexer;
 pub mod project;
 pub mod punctuation;
 pub mod rules;
+pub mod template;
 pub mod texlog;

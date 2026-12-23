@@ -374,6 +374,14 @@ impl Runner<'_> {
             .env("max_print_line", "100000")
             .env("error_line", "254")
             .env("half_error_line", "238");
+        // latexminted など、TeX から呼ばれるものは同じフォルダにある。利用者の PATH は変えない。
+        if let Some(folder) = path.parent() {
+            let rest = std::env::var_os("PATH").unwrap_or_default();
+            let folders = std::iter::once(folder.to_owned()).chain(std::env::split_paths(&rest));
+            if let Ok(joined) = std::env::join_paths(folders) {
+                command.env("PATH", joined);
+            }
+        }
         for (name, value) in &self.job.recipe.environment {
             command.env(name, value);
         }

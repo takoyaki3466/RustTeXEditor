@@ -448,6 +448,13 @@ pub fn from_log(project: &Project, messages: &[Message], run: u64) -> Vec<Diagno
             Topic::MissingCharacter => {
                 ("tex-character", "フォントにない文字があり、PDF に出ていません".to_owned())
             }
+            // それぞれの場所で、もう伝えている。
+            Topic::Warning
+                if message.text.starts_with("There were ")
+                    || message.text.starts_with("Label(s) may have changed") =>
+            {
+                continue;
+            }
             Topic::Warning => ("tex-warning", message.text.clone()),
         };
         let severity = match message.topic {
@@ -455,7 +462,19 @@ pub fn from_log(project: &Project, messages: &[Message], run: u64) -> Vec<Diagno
             Topic::Warning if file.is_none() => Severity::Info,
             _ => message.severity,
         };
-        let span = document.zip(line).map(|(document, line)| document.line_range(line));
+        // 名前がその行にあれば、そこだけを指す。
+        let span = document.zip(line).map(|(document, line)| {
+            let range = document.line_range(line);
+            let name = quoted();
+            let named = matches!(
+                message.topic,
+                Topic::UndefinedReference | Topic::UndefinedCitation | Topic::DuplicateLabel
+            ) && !name.is_empty();
+            match document.line(line).find(&name).filter(|_| named) {
+                Some(at) => range.start + at..range.start + at + name.len(),
+                None => range,
+            }
+        });
         let next = Diagnostic {
             rule: rule.to_owned(),
             severity,
@@ -609,6 +628,17 @@ mod tests {
                 "行が右に 10 mm はみ出しています",
             ]
         );
+    }
+
+    #[test]
+    fn undefined_reference_points_at_the_name() {
+        let text = "\\documentclass{article}\n文章\\tref{tab:x}文章\n";
+        let folder = Folder::new(&[("main.tex", text.as_bytes())]);
+        let project = Project::open(&folder.0).unwrap();
+        let log =
+            "(./main.tex\nLaTeX Warning: Reference `tab:x' on page 1 undefined on input line 2.\n";
+        let found = from_log(&project, &texlog::parse(log), 1);
+        assert_eq!(&text[found[0].span.clone().unwrap()], "tab:x");
     }
 
     #[test]

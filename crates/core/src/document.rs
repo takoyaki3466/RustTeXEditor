@@ -64,6 +64,8 @@ struct Change {
     edits: Vec<(Edit, String)>,
     /// 続けて打った文字を1つにまとめてよい。
     typing: bool,
+    /// 変える前と後の番号。
+    revisions: (u64, u64),
 }
 
 #[derive(Clone, Debug)]
@@ -217,30 +219,37 @@ impl Document {
             applied.push((edit, old));
         }
         self.redo.clear();
-        self.revision = self.next.max(self.revision + 1);
-        self.next = self.revision;
+        let before = self.revision;
+        self.next += 1;
+        self.revision = self.next;
         if typing && self.join_typing(&applied) {
             return Ok(());
         }
-        self.undo.push(Change { label: label.to_owned(), group, edits: applied, typing });
+        let revisions = (before, self.revision);
+        self.undo.push(Change {
+            label: label.to_owned(),
+            group,
+            edits: applied,
+            typing,
+            revisions,
+        });
         Ok(())
     }
 
     fn join_typing(&mut self, applied: &[(Edit, String)]) -> bool {
         let [(edit, old)] = applied else { return false };
-        // 保存した時点をまたいでまとめると、保存済みの状態に戻れなくなる。
-        if self.saved + 1 == self.revision {
-            return false;
-        }
+        let revision = self.revision;
         let Some(last) = self.undo.last_mut().filter(|last| last.typing) else { return false };
         let [(previous, removed)] = &mut last.edits[..] else { return false };
         let end = previous.range.start + previous.text.len();
         if old.is_empty() && !edit.text.is_empty() && edit.range.start == end {
             previous.text.push_str(&edit.text);
+            last.revisions.1 = revision;
             return true;
         }
         if edit.text.is_empty() && edit.range.end == end && previous.text.ends_with(old.as_str()) {
             previous.text.truncate(previous.text.len() - old.len());
+            last.revisions.1 = revision;
             return true;
         }
         // 続けて消したとき。
@@ -250,6 +259,7 @@ impl Document {
         {
             removed.insert_str(0, old);
             previous.range.start = edit.range.start;
+            last.revisions.1 = revision;
             return true;
         }
         false
@@ -275,8 +285,8 @@ impl Document {
             at = edit.range.start + old.len();
             self.replace(edit.range.start..edit.range.start + edit.text.len(), old);
         }
+        self.revision = change.revisions.0;
         self.redo.push(change);
-        self.bump();
         Some(at)
     }
 
@@ -288,14 +298,9 @@ impl Document {
             self.replace(edit.range.clone(), &edit.text);
         }
         change.typing = false;
+        self.revision = change.revisions.1;
         self.undo.push(change);
-        self.bump();
         Some(at)
-    }
-
-    fn bump(&mut self) {
-        self.next += 1;
-        self.revision = self.next;
     }
 
     /// 本文を置き換え、消えた文字を返す。変わった行だけを解析し直す。
@@ -564,7 +569,9 @@ mod tests {
         assert!(document.is_modified());
         document.undo();
         assert_eq!(document.text(), "abc");
+        assert!(!document.is_modified());
         document.undo();
+        assert!(document.is_modified());
         assert_eq!(document.text(), "");
     }
 
