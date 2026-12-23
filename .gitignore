@@ -1,0 +1,6 @@
+/target/
+/proposal/
+/samples/
+/templates/**/original/
+*.log
+__pycache__/
