@@ -26,7 +26,10 @@ actions!(
         End,
         Paste,
         Cut,
-        Copy
+        Copy,
+        Enter,
+        Next,
+        Previous
     ]
 );
 
@@ -44,6 +47,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-a", SelectAll, context),
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
+        KeyBinding::new("enter", Enter, context),
+        KeyBinding::new("tab", Next, context),
+        KeyBinding::new("shift-tab", Previous, context),
         KeyBinding::new("ctrl-v", Paste, context),
         KeyBinding::new("ctrl-c", Copy, context),
         KeyBinding::new("ctrl-x", Cut, context),

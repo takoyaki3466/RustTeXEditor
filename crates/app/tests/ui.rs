@@ -1,0 +1,397 @@
+//! 通し確認。実際の窓を開き、画面の操作を順に行って、ソースと PDF を確かめる。
+//!
+//! 文書と設定は一時フォルダに置く。TeX がなければ、PDF に関わる所だけを飛ばす。
+//! 環境変数 `TE_SHOTS` にフォルダを指定すると、各画面の画像を残す（Python が必要）。
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use gpui::{AnyWindowHandle, AppContext, AsyncApp, ClipboardItem, Entity, Keystroke, WindowHandle};
+use te_core::engine::Toolchain;
+use te_core::table::Change;
+use tex_editor::model::Model;
+use tex_editor::settings::{Paths, ThemeMode};
+use tex_editor::views::{self, Root, Task};
+
+struct Driver {
+    root: WindowHandle<Root>,
+    model: Entity<Model>,
+}
+
+async fn pause(cx: &AsyncApp, milliseconds: u64) {
+    cx.background_executor().timer(Duration::from_millis(milliseconds)).await;
+}
+
+/// 条件が成り立つまで待つ。時間切れなら、何を待っていたかを示して失敗する。
+async fn until(
+    what: &str,
+    seconds: u64,
+    cx: &mut AsyncApp,
+    mut done: impl FnMut(&mut AsyncApp) -> bool,
+) {
+    let start = Instant::now();
+    while !done(cx) {
+        assert!(start.elapsed() < Duration::from_secs(seconds), "時間切れ：{what}");
+        pause(cx, 20).await;
+    }
+}
+
+impl Driver {
+    fn with<R>(
+        &self,
+        cx: &mut AsyncApp,
+        work: impl FnOnce(&mut Root, &mut gpui::Window, &mut gpui::Context<Root>) -> R,
+    ) -> R {
+        self.root.update(cx, work).expect("窓がない")
+    }
+
+    fn model<R>(
+        &self,
+        cx: &mut AsyncApp,
+        work: impl FnOnce(&mut Model, &mut gpui::Context<Model>) -> R,
+    ) -> R {
+        self.model.update(cx, work)
+    }
+
+    fn key(&self, key: &'static str, cx: &mut AsyncApp) {
+        let window: AnyWindowHandle = self.root.into();
+        let stroke = Keystroke::parse(key).unwrap();
+        window.update(cx, |_, window, cx| window.dispatch_keystroke(stroke, cx)).unwrap();
+    }
+
+    fn screen(&self, cx: &mut AsyncApp) -> &'static str {
+        self.with(cx, |root, _, _| root.screen())
+    }
+
+    fn text(&self, file: &str, cx: &mut AsyncApp) -> String {
+        self.model(cx, |model, _| {
+            model.project.as_ref().unwrap().document(file).unwrap().text().to_owned()
+        })
+    }
+
+    /// 本文の中の、その文字のある所へカーソルを移す。
+    fn go(&self, needle: &str, cx: &mut AsyncApp) {
+        let text = self.text("report.tex", cx);
+        let at = text.find(needle).unwrap_or_else(|| panic!("本文にない：{needle}"));
+        self.model(cx, |model, cx| model.show("report.tex", Some(at..at), cx));
+    }
+
+    async fn form(&self, task: Task, fields: &[(&str, &str)], shot: &str, cx: &mut AsyncApp) {
+        pause(cx, 60).await;
+        self.with(cx, |root, window, cx| {
+            root.show_form(task, window, cx);
+            for (key, value) in fields {
+                root.fill_field(key, value, window, cx);
+            }
+        });
+        self.shot(shot, cx).await;
+        self.with(cx, |root, _, cx| {
+            root.submit(cx);
+            assert_eq!(root.form_error(), None, "{task:?}");
+            assert_eq!(root.screen(), "changes", "{task:?}");
+        });
+    }
+
+    fn accept(&self, cx: &mut AsyncApp) {
+        self.with(cx, |root, _, cx| {
+            root.accept(cx);
+            assert_eq!(root.screen(), "pdf", "変更が加わらない");
+        });
+    }
+
+    async fn shot(&self, name: &str, cx: &mut AsyncApp) {
+        let Some(folder) = std::env::var_os("TE_SHOTS").map(PathBuf::from) else { return };
+        if name.is_empty() {
+            return;
+        }
+        pause(cx, 300).await;
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/capture.py");
+        let mut command = Command::new("python");
+        command.args([script, &std::process::id().to_string()]);
+        command.arg(folder.join(format!("{name}.png"))).stdout(Stdio::null());
+        let status = cx.background_spawn(async move { command.status() }).await;
+        assert!(status.is_ok_and(|status| status.success()), "画像を保存できない：{name}");
+    }
+
+    async fn build(&self, cx: &mut AsyncApp) {
+        self.key("f5", cx);
+        until("PDF の作成が始まる", 5, cx, |cx| {
+            self.model(cx, |model, _| model.is_building())
+        })
+        .await;
+        until("PDF の作成が終わる", 120, cx, |cx| {
+            self.model(cx, |model, _| !model.is_building())
+        })
+        .await;
+        let (built, stale) = self.model(cx, |model, _| (model.built.is_some(), model.is_stale()));
+        let problems = self.model(cx, |model, _| model.problems());
+        assert!(built && !stale, "PDF ができない：{problems:?}");
+    }
+}
+
+async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
+    pause(cx, 400).await;
+    driver.shot("01-start", cx).await;
+    let root = folder.join("文書/main.tex");
+    driver.model(cx, |model, cx| model.open(&root, cx));
+    until("文書が開く", 10, cx, |cx| driver.model(cx, |model, _| model.project.is_some())).await;
+    driver.model(cx, |model, cx| model.show("report.tex", Some(0..0), cx));
+    if tex {
+        driver.build(cx).await;
+    }
+    pause(cx, 600).await;
+    driver.shot("02-main", cx).await;
+
+    // 入力して、取り消す。
+    let before = driver.text("report.tex", cx);
+    driver.go("画像を分類する", cx);
+    pause(cx, 60).await;
+    driver.key("a", cx);
+    assert_eq!(driver.text("report.tex", cx), before.replacen("画像を", "a画像を", 1));
+    driver.key("ctrl-z", cx);
+    assert_eq!(driver.text("report.tex", cx), before);
+
+    // 問題の一覧、詳しい説明、直し方。
+    driver.with(cx, |root, _, cx| root.show_problems(cx));
+    driver.shot("03-problems", cx).await;
+    assert!(
+        driver.with(cx, |root, _, cx| root.show_problem("overfull-table", cx)),
+        "はみ出す表を見つけない"
+    );
+    driver.shot("04-problem", cx).await;
+    driver.key("escape", cx);
+    assert_eq!(driver.screen(cx), "problems", "前の画面に戻らない");
+    driver.key("escape", cx);
+    assert_eq!(driver.screen(cx), "pdf");
+
+    // 図を入れる。
+    driver.go("\\section{結果}", cx);
+    let fields = [("file", "figures/other.png"), ("caption", "ほかの例"), ("width", "50")];
+    driver.form(Task::Figure, &fields, "05-figure", cx).await;
+    driver.shot("06-changes", cx).await;
+    driver.accept(cx);
+    let text = driver.text("report.tex", cx);
+    assert!(text.contains("\\includegraphics[width=0.5\\linewidth]{figures/other.png}"), "{text}");
+    assert!(text.contains("\\caption{ほかの例}\\label{fig:other}"));
+
+    // 確認で戻れば、ソースは変わらない。
+    driver.form(Task::Table, &[("caption", "新しい表")], "07-table", cx).await;
+    driver.key("escape", cx);
+    assert_eq!(driver.screen(cx), "form");
+    driver.key("escape", cx);
+    assert_eq!(driver.text("report.tex", cx), text);
+
+    // 数式、参照、見出し、コード。
+    driver.go("前処理を", cx);
+    driver
+        .form(Task::Formula, &[("mode", "番号つき"), ("label", "eq:new")], "08-formula", cx)
+        .await;
+    driver.accept(cx);
+    driver.go("前処理を", cx);
+    driver.form(Task::Reference, &[("label", "eq:new")], "09-reference", cx).await;
+    driver.accept(cx);
+    assert!(driver.text("report.tex", cx).contains("\\ref{eq:new}前処理を"));
+    driver.go("\\section{考察}", cx);
+    driver.form(Task::Heading, &[("title", "まとめ")], "10-heading", cx).await;
+    driver.accept(cx);
+    assert!(driver.text("report.tex", cx).contains("\\section{まとめ}"));
+    driver.go("使用した器具を", cx);
+    let fields =
+        [("lines", "4-7"), ("caption", "関数"), ("style", "言語ごとに決める"), ("look", "カラー")];
+    driver.form(Task::Code, &fields, "11-code", cx).await;
+    driver.shot("12-code-changes", cx).await;
+    driver.accept(cx);
+    let main = driver.text("main.tex", cx);
+    assert!(main.contains("\\lstdefinestyle") && main.contains("{color}"), "{main}");
+
+    // 図の大きさと置き方。
+    driver.go("\\caption{画像の例}", cx);
+    let fields = [("size", "40"), ("caption", "入力画像の例"), ("above", "4")];
+    driver.form(Task::EditFloat, &fields, "13-float", cx).await;
+    driver.accept(cx);
+    let text = driver.text("report.tex", cx);
+    assert!(text.contains("width=0.4\\linewidth") && text.contains("入力画像の例"), "{text}");
+
+    // 表の編集。
+    driver.go("初期 & 100", cx);
+    pause(cx, 60).await;
+    driver.with(cx, |root, window, cx| {
+        root.edit_table(window, cx);
+        assert_eq!(root.screen(), "grid");
+        root.select_cell(1, 2, window, cx);
+        root.fill_cell("0.75", window, cx);
+        root.change_table(Change::InsertRow(3), window, cx);
+        root.select_cell(3, 0, window, cx);
+        root.fill_cell("最終", window, cx);
+    });
+    driver.shot("14-grid", cx).await;
+    driver.with(cx, |root, _, cx| {
+        root.confirm_table(cx);
+        assert_eq!(root.screen(), "changes");
+    });
+    driver.shot("15-grid-changes", cx).await;
+    driver.accept(cx);
+    let text = driver.text("report.tex", cx);
+    assert!(text.contains("初期 & 100 & 0.75\\\\") && text.contains("最終 &"), "{text}");
+
+    // URL の貼り付け。
+    driver.go("使用した器具を", cx);
+    pause(cx, 60).await;
+    // 普段のクリップボードの中身は、使った後に戻す。
+    let kept = cx.update(|cx| cx.read_from_clipboard());
+    cx.update(|cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("https://example.com/a_b?x=1".into()))
+    });
+    driver.key("ctrl-v", cx);
+    if let Some(kept) = kept {
+        cx.update(|cx| cx.write_to_clipboard(kept));
+    }
+    assert!(driver.with(cx, |root, _, _| root.has_pasted_url()));
+    driver.shot("16-pasted", cx).await;
+    driver.form(Task::Url, &[("mode", "そのまま見せる")], "17-url", cx).await;
+    driver.accept(cx);
+    assert!(driver.text("report.tex", cx).contains("\\url{https://example.com/a_b?x=1}使用"));
+
+    // 句読点。
+    driver.form(Task::Punctuation, &[("style", "，．")], "18-punctuation", cx).await;
+    driver.accept(cx);
+    assert!(!driver.text("report.tex", cx).contains('。'));
+
+    // 変えた後も PDF になる。
+    if tex {
+        driver.build(cx).await;
+        driver.go("枚数が少ない", cx);
+        driver.key("ctrl-alt-j", cx);
+        pause(cx, 900).await;
+        driver.shot("19-sync", cx).await;
+        let (file, line) = driver.model(cx, |model, cx| {
+            let place = {
+                let sync = model.built.as_ref().unwrap().sync.as_ref().expect("対応の記録がない");
+                let path = model.project.as_ref().unwrap().folder.join("report.tex");
+                let line = model
+                    .project
+                    .as_ref()
+                    .unwrap()
+                    .document("report.tex")
+                    .unwrap()
+                    .line_of(model.cursor);
+                sync.forward(&te_core::synctex::key(&path), line).expect("PDF の場所がわからない")
+            };
+            model.show("main.tex", Some(0..0), cx);
+            model.find_in_source(place.page, place.x + 2., place.y + place.height / 2., cx);
+            let document = model.project.as_ref().unwrap().document(&model.current).unwrap();
+            (model.current.clone(), document.line_of(model.cursor))
+        });
+        let text = driver.text("report.tex", cx);
+        let expected = text.lines().position(|line| line.starts_with("枚数が少ない")).unwrap();
+        assert_eq!(file, "report.tex");
+        assert!(line.abs_diff(expected) <= 1, "PDF から別の行へ移る：{line} と {expected}");
+    }
+
+    // 検索。
+    driver.with(cx, |root, window, cx| {
+        root.find(window, cx);
+        root.set_kind(2, cx);
+    });
+    driver.shot("20-search", cx).await;
+
+    // 設定と、変更の記録。
+    driver.with(cx, |root, _, cx| root.show_options(cx));
+    driver.shot("21-options", cx).await;
+    driver.model(cx, |model, cx| model.change_settings(cx, |s| s.theme = ThemeMode::Dark));
+    driver.shot("22-options-dark", cx).await;
+
+    // テンプレート。
+    driver.with(cx, |root, _, cx| root.show_templates(cx));
+    driver.shot("23-templates", cx).await;
+    let source = folder.join("配布");
+    driver.with(cx, |root, _, cx| root.import(source, cx));
+    until("取り込みが終わる", 20, cx, |cx| driver.screen(cx) == "template").await;
+    driver.shot("24-template", cx).await;
+    if tex {
+        driver.with(cx, |root, _, cx| root.try_package(cx));
+        until("試しの PDF", 120, cx, |cx| {
+            driver.with(cx, |root, _, _| root.trial_result().is_some())
+        })
+        .await;
+        driver.shot("25-trial", cx).await;
+        assert_eq!(driver.with(cx, |root, _, _| root.trial_result()), Some(true));
+    }
+    driver.with(cx, |root, _, cx| root.approve(cx));
+    driver.shot("26-approved", cx).await;
+
+    // 保存すると、変わっていないファイルはそのまま残る。
+    assert!(driver.model(cx, |model, cx| model.save(cx)));
+    let made = folder.join("作った文書");
+    let target = made.clone();
+    driver.with(cx, |root, _, cx| root.create_at(target, cx));
+    until("作った文書が開く", 20, cx, |cx| {
+        driver.model(cx, |model, _| {
+            model.project.as_ref().is_some_and(|project| project.folder.ends_with("作った文書"))
+        })
+    })
+    .await;
+    driver.shot("27-created", cx).await;
+    let copied = std::fs::read(made.join("report.tex")).unwrap();
+    assert_eq!(copied, std::fs::read(fixture().join("report.tex")).unwrap(), "原本と違う");
+}
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture")
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn main() {
+    let folder = std::env::temp_dir().join(format!("te-ui-{}", std::process::id()));
+    copy(&fixture(), &folder.join("文書"));
+    copy(&fixture(), &folder.join("配布"));
+    let data = folder.join("設定");
+    std::fs::create_dir_all(&data).unwrap();
+    let paths = Paths {
+        settings: data.join("settings.toml"),
+        log: data.join("error.log"),
+        templates: data.join("templates"),
+    };
+    std::fs::write(&paths.settings, "theme = \"light\"\nwindow = [40.0, 30.0, 1440.0, 900.0]\n")
+        .unwrap();
+    let hook = std::panic::take_hook();
+    let shown = folder.clone();
+    // 画面の処理の中で失敗しても、窓を残さず、失敗として終わる。
+    std::panic::set_hook(Box::new(move |info| {
+        hook(info);
+        let _ = std::fs::remove_dir_all(&shown);
+        std::process::exit(1);
+    }));
+    let tex = !Toolchain::detect(None).is_empty();
+    if !tex {
+        println!("TeX がないため、PDF に関わる確認を飛ばす");
+    }
+    gpui_platform::application().run(move |cx| {
+        let model = tex_editor::init(paths, cx);
+        views::open(model.clone(), cx);
+        cx.spawn(async move |cx| {
+            until("窓が開く", 10, cx, |cx| cx.update(|cx| !cx.windows().is_empty())).await;
+            let window = cx.update(|cx| cx.windows()[0]);
+            let root = window.downcast::<Root>().expect("別の窓");
+            let driver = Driver { root, model };
+            let start = Instant::now();
+            scenario(&driver, &folder, tex, cx).await;
+            println!("通し確認：成功（{:.1} 秒）", start.elapsed().as_secs_f32());
+            let _ = std::fs::remove_dir_all(&folder);
+            std::process::exit(0);
+        })
+        .detach();
+    });
+}

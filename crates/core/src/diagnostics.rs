@@ -105,6 +105,7 @@ pub fn check(project: &Project, profile: &Profile, facts: &Facts) -> Vec<Diagnos
     for path in &paths {
         syntax(&mut check, path);
         files(&mut check, path);
+        wide_tables(&mut check, path);
     }
     labels(&mut check, &paths, rooted);
     if rooted {
@@ -137,6 +138,64 @@ fn syntax(check: &mut Check<'_>, path: &str) {
             Problem::UnclosedMath(span) => ("math", span, "数式が閉じていません".to_owned()),
         };
         check.add(rule, Severity::Error, Some((path, span.clone())), message);
+    }
+}
+
+/// 本文の幅に入る、半角の文字数の目安（A4 で 10〜10.5 pt）。
+const LINE_WIDTH: usize = 94;
+
+/// 折り返さない列だけの表で、文字数から見て幅が足りないもの。
+fn wide_tables(check: &mut Check<'_>, path: &str) {
+    let (Some(index), Some(document)) = (check.project.index(path), check.project.document(path))
+    else {
+        return;
+    };
+    let text = document.text();
+    for table in crate::table::tables(text, &index) {
+        let environment = &index.environments[table.environment];
+        let fixed = table.columns.iter().any(|column| column.align().is_none());
+        // 縮める指定がすでにあれば、文字数だけではわからない。
+        let from = environment
+            .parent
+            .map_or(environment.span.start, |parent| index.environments[parent].body.start);
+        let shrunk = index.tokens.iter().any(|token| {
+            from <= token.start
+                && token.start < environment.span.start
+                && matches!(
+                    &text[token.span()],
+                    "\\small"
+                        | "\\footnotesize"
+                        | "\\scriptsize"
+                        | "\\tiny"
+                        | "\\resizebox"
+                        | "\\scalebox"
+                )
+        });
+        let turned = index.ancestor(environment.parent, |name| {
+            name.contains("landscape") || name.contains("sideways")
+        });
+        if fixed || shrunk || turned.is_some() || !table.is_editable() || table.name == "array" {
+            continue;
+        }
+        let width: usize = (0..table.columns.len())
+            .map(|column| {
+                let cells = table.rows.iter().filter_map(|row| row.cells.get(column));
+                let width =
+                    |text: &str| text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+                cells
+                    .filter(|cell| cell.columns == 1)
+                    .map(|cell| width(&cell.text))
+                    .max()
+                    .unwrap_or(0)
+                    + 2
+            })
+            .sum();
+        if width > LINE_WIDTH {
+            let place = Some((path, environment.span.clone()));
+            check
+                .add("overfull-table", Severity::Warning, place, "表が右にはみ出す可能性があります")
+                .certain = false;
+        }
     }
 }
 

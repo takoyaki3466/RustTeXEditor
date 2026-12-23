@@ -4,14 +4,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    Bounds, Context, Corners, Entity, IntoElement, Pixels, RenderImage, ScrollEvent, Styled,
-    Subscription, Window, canvas, div, fill, point, prelude::*, px, size,
+    Bounds, Context, Corners, Entity, IntoElement, MouseButton, MouseDownEvent, Pixels,
+    RenderImage, ScrollEvent, Styled, Subscription, Window, canvas, div, fill, point, prelude::*,
+    px, size,
 };
 
+use te_core::synctex::Place;
+
 use crate::model::{Event, Model};
-use crate::theme::Theme;
+use crate::theme::{Theme, alpha};
 
 const GAP: f32 = 16.;
+/// Windows の PDF の単位（1/96 インチ）で表した 1/72 インチ。
+const POINT: f32 = 96. / 72.;
 /// 影と端のための余白。
 const EDGE: f32 = 8.;
 
@@ -29,6 +34,11 @@ pub struct Preview {
     images: HashMap<usize, Shown>,
     loading: HashMap<usize, u32>,
     generation: u64,
+    /// 最後に描いたときの、ページの場所。
+    shown: Vec<Bounds<Pixels>>,
+    /// 次に描くとき、見せる場所。
+    target: Option<Place>,
+    marked: Option<Place>,
     _model: [Subscription; 2],
 }
 
@@ -38,6 +48,7 @@ impl Preview {
             // 同じ文書を作り直したときは、見ている場所と前の絵を保つ（ちらつかせない）。
             Event::PdfChanged => {
                 this.generation += 1;
+                this.marked = None;
                 this.loading.clear();
                 for shown in this.images.values_mut() {
                     shown.width = 0;
@@ -53,6 +64,11 @@ impl Preview {
                 cx.notify();
             }
             Event::Jump(_) => {}
+            Event::Reveal(place) => {
+                this.target = Some(*place);
+                this.marked = Some(*place);
+                cx.notify();
+            }
         });
         let changes = cx.observe(&model, |_, _, cx| cx.notify());
         Self {
@@ -63,6 +79,9 @@ impl Preview {
             images: HashMap::new(),
             loading: HashMap::new(),
             generation: 0,
+            shown: Vec::new(),
+            target: None,
+            marked: None,
             _model: [events, changes],
         }
     }
@@ -96,6 +115,13 @@ impl Preview {
             places.push(Bounds::new(point(px(EDGE), top), page));
             top += page.height + px(GAP);
         }
+        if let Some(target) = self.target.take()
+            && let (Some(place), Some((_, height))) =
+                (places.get(target.page), built.pdf.pages.get(target.page))
+        {
+            let y = place.top() + place.size.height * (target.y as f32 * POINT / height);
+            self.scroll = y - bounds.size.height * 0.35;
+        }
         let limit = (top - px(GAP - EDGE) - bounds.size.height).max(px(0.));
         self.scroll = self.scroll.clamp(px(0.), limit);
         let over = ((width - room) / 2.).max(px(0.));
@@ -103,6 +129,25 @@ impl Preview {
         let left = (room - width) / 2. - self.side;
         let moved = point(bounds.left() + left, bounds.top() - self.scroll);
         places.iter().map(|place| *place + moved).collect()
+    }
+
+    /// 2回押した所に当たるソースへ移る。
+    fn pressed(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+        if event.click_count != 2 {
+            return;
+        }
+        let found = self.shown.iter().position(|place| place.contains(&event.position));
+        let Some(page) = found else { return };
+        let Some(width) = self.model.read(cx).built.as_ref().map(|b| b.pdf.pages[page].0) else {
+            return;
+        };
+        let place = self.shown[page];
+        let scale = f64::from(width / POINT / place.size.width.as_f32());
+        let at = event.position - place.origin;
+        let (x, y) = (f64::from(at.x.as_f32()) * scale, f64::from(at.y.as_f32()) * scale);
+        self.model.update(cx, |model, cx| model.find_in_source(page, x, y, cx));
     }
 
     fn request(&mut self, page: usize, width: u32, cx: &mut Context<Self>) {
@@ -147,8 +192,9 @@ impl Preview {
         bounds: Bounds<Pixels>,
         scale: f32,
         cx: &mut Context<Self>,
-    ) -> Vec<(Bounds<Pixels>, Option<Arc<RenderImage>>)> {
+    ) -> (Vec<(Bounds<Pixels>, Option<Arc<RenderImage>>)>, Option<Bounds<Pixels>>) {
         let places = self.places(bounds, cx);
+        self.shown.clone_from(&places);
         // 1つ前後のページも先に絵にしておく。
         let near = Bounds::new(
             point(bounds.left(), bounds.top() - bounds.size.height * 0.5),
@@ -165,7 +211,14 @@ impl Preview {
             self.request(page, width, cx);
             shown.push((*place, self.images.get(&page).map(|shown| shown.image.clone())));
         }
-        shown
+        let mark = self.marked.and_then(|mark| {
+            let place = places.get(mark.page)?;
+            let (width, _) = self.model.read(cx).built.as_ref()?.pdf.pages.get(mark.page)?;
+            let length = |value: f64| place.size.width * (value as f32 * POINT / width);
+            let origin = place.origin + point(length(mark.x), length(mark.y));
+            Some(Bounds::new(origin, size(length(mark.width), length(mark.height))).dilate(px(3.)))
+        });
+        (shown, mark)
     }
 }
 
@@ -180,13 +233,14 @@ impl Render for Preview {
             .size_full()
             .overflow_hidden()
             .on_scroll(cx.listener(Self::wheel))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::pressed))
             .child(
                 canvas(
                     move |bounds, window, cx| {
                         let scale = window.scale_factor();
                         this.update(cx, |this, cx| this.arrange(bounds, scale, cx))
                     },
-                    move |_, pages, window, _| {
+                    move |_, (pages, mark), window, _| {
                         for (place, image) in pages {
                             let edge = place.dilate(px(1.));
                             window.paint_quad(fill(edge, theme.ink(0.08)));
@@ -201,6 +255,10 @@ impl Render for Preview {
                                     false,
                                 );
                             }
+                        }
+                        if let Some(mark) = mark {
+                            let color = alpha(theme.accent, 0.18);
+                            window.paint_quad(fill(mark, color).corner_radii(px(3.)));
                         }
                     },
                 )

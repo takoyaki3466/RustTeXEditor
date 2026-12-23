@@ -1,0 +1,52 @@
+\section{目的}
+画像を分類する手順を作り，学習用の枚数と正解率の関係を調べる．
+
+\section{方法}
+入力$x$に対する出力を式(\ref{eq:conv})で求める．
+
+\begin{equation}
+  y=\sum_{i=1}^{n} w_i x_i + b
+  \label{eq:conv}
+\end{equation}
+
+前処理を図\ref{fig:sample}に示す．
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.6\linewidth]{figures/sample.png}
+  \caption{画像の例}\label{fig:sample}
+\end{figure}
+
+\lstinputlisting[language=Python]{code/example.py}
+
+\section{結果}
+結果を表\ref{tab:result}に示す．
+
+\begin{table}[htbp]
+  \caption{正解率}\label{tab:result}
+  \centering
+  \begin{tabular}{lrr}\toprule
+    方法 & 枚数 & 正解率\\\midrule
+    初期 & 100 & 0.71\\
+    改良 & 800 & 0.93\\\bottomrule
+  \end{tabular}
+\end{table}
+
+使用した器具を表\ref{tab:equipment}に示す。
+
+\begin{table}[htbp]
+  \caption{使用器具}\label{tab:equipment}
+  \centering
+  \begin{tabular}{lllll}\toprule
+    名称 & 製造会社 & 型式 & 製造番号 & 備品番号\\\midrule
+    産業用カメラ（固定焦点，照明つき） & 光学機器製作所 & CAM-2400-GigE & A10234-000117 & 2026-0117-0001\\
+    照明装置 & 光学機器製作所 & LED-80 & B55120-000118 & 2026-0118-0002\\\bottomrule
+  \end{tabular}
+\end{table}
+
+\section{考察}
+枚数が少ないときは，背景の明るさに影響されたと考えられる\cite{book}．
+
+\begin{thebibliography}{9}
+  \bibitem{book} 著者名，『書名』，出版社，2020．
+\end{thebibliography}

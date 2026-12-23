@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -53,10 +53,23 @@ pub struct Asset {
 #[derive(Debug)]
 pub struct File {
     pub document: Document,
-    index: Arc<Index>,
-    indexed: Option<u64>,
+    /// 構造の索引と、それを作った本文の番号。本文が変わったら、次に使うときに作り直す。
+    index: Mutex<(Option<u64>, Arc<Index>)>,
     /// 読んだときの内容。ほかのアプリの変更に気づくため。
     disk: [u8; 32],
+}
+
+impl File {
+    /// いまの本文に合った索引と、作り直したかどうか。
+    fn fresh_index(&self, syntax: &Syntax) -> (Arc<Index>, bool) {
+        let mut slot = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        let stale = slot.0 != Some(self.document.revision());
+        if stale {
+            *slot =
+                (Some(self.document.revision()), Arc::new(Index::build(&self.document, syntax)));
+        }
+        (slot.1.clone(), stale)
+    }
 }
 
 #[derive(Debug)]
@@ -218,8 +231,8 @@ impl Project {
         }
         let document = Document::new(text, encoding, self.syntax.verbatim.clone());
         let index = Arc::new(Index::build(&document, &self.syntax));
-        let indexed = Some(document.revision());
-        self.files.insert(path.to_owned(), File { document, index, indexed, disk: digest(&bytes) });
+        let index = Mutex::new((Some(document.revision()), index));
+        self.files.insert(path.to_owned(), File { document, index, disk: digest(&bytes) });
         Ok(())
     }
 
@@ -235,7 +248,7 @@ impl Project {
         self.syntax = syntax;
         for file in self.files.values_mut() {
             file.document.set_verbatim(self.syntax.verbatim.clone());
-            file.indexed = None;
+            file.index.get_mut().unwrap_or_else(PoisonError::into_inner).0 = None;
         }
         self.refresh();
     }
@@ -243,18 +256,14 @@ impl Project {
     /// 変わったファイルの索引だけを作り直す。作り直した数を返す。
     pub fn refresh(&mut self) -> usize {
         let mut rebuilt = 0;
-        for file in self.files.values_mut() {
-            if file.indexed != Some(file.document.revision()) {
-                file.index = Arc::new(Index::build(&file.document, &self.syntax));
-                file.indexed = Some(file.document.revision());
-                rebuilt += 1;
-            }
+        for file in self.files.values() {
+            rebuilt += usize::from(file.fresh_index(&self.syntax).1);
         }
         rebuilt
     }
 
     pub fn index(&self, path: &str) -> Option<Arc<Index>> {
-        self.files.get(path).map(|file| file.index.clone())
+        self.files.get(path).map(|file| file.fresh_index(&self.syntax).0)
     }
 
     pub fn document(&self, path: &str) -> Option<&Document> {
@@ -277,7 +286,9 @@ impl Project {
             .collect();
         self.files
             .iter()
-            .filter(|(path, file)| file.index.class.is_some() && !included.contains(*path))
+            .filter(|(path, file)| {
+                file.fresh_index(&self.syntax).0.class.is_some() && !included.contains(*path)
+            })
             .filter(|(path, _)| !is_style(path))
             .map(|(path, _)| path.clone())
             .collect()
@@ -295,7 +306,7 @@ impl Project {
     pub fn relations_of(&self, path: &str) -> Vec<Relation> {
         let Some(file) = self.files.get(path) else { return Vec::new() };
         let text = file.document.text();
-        let index = &file.index;
+        let index = file.fresh_index(&self.syntax).0;
         let mut found = Vec::new();
         let mut add = |call: &Call, argument: usize, kind: RelationKind, extensions: &[&str]| {
             let Some(argument) = call.required(argument) else { return };
@@ -387,7 +398,8 @@ impl Project {
             return Vec::new();
         };
         let text = file.document.text();
-        file.index
+        file.fresh_index(&self.syntax)
+            .0
             .settings
             .iter()
             .filter(|call| call.name == "graphicspath")
@@ -605,8 +617,8 @@ impl Project {
             .unwrap_or_default()
     }
 
-    /// 履歴の前の内容に戻す。戻した操作も取り消せる。
-    pub fn restore(&mut self, entry: &HistoryEntry) -> io::Result<()> {
+    /// 履歴の前の内容に戻す編集。いまと同じファイルは含めない。
+    pub fn restore_edits(&self, entry: &HistoryEntry) -> io::Result<BTreeMap<String, Vec<Edit>>> {
         let objects = self.folder.join(DATA).join("history").join("objects");
         let mut edits = BTreeMap::new();
         for file in &entry.file {
@@ -619,8 +631,16 @@ impl Project {
                 .encoding()
                 .decode(&bytes)
                 .ok_or_else(|| io::Error::other("履歴の文字コードが違います"))?;
-            edits.insert(file.path.clone(), vec![Edit::new(0..document.text().len(), text)]);
+            if text != document.text() {
+                edits.insert(file.path.clone(), vec![Edit::new(0..document.text().len(), text)]);
+            }
         }
+        Ok(edits)
+    }
+
+    /// 履歴の前の内容に戻す。戻した操作も取り消せる。
+    pub fn restore(&mut self, entry: &HistoryEntry) -> io::Result<()> {
+        let edits = self.restore_edits(entry)?;
         self.apply(edits, &format!("「{}」の前に戻す", entry.label)).map_err(io::Error::other)
     }
 }
@@ -864,6 +884,13 @@ pub(crate) mod tests {
         assert_eq!(project.refresh(), 0);
         project.document_mut("main.tex").unwrap().type_text(Edit::insert(0, "%")).unwrap();
         assert_eq!(project.refresh(), 1);
+        // 作り直しを頼まなくても、索引は本文とずれない。
+        project.document_mut("main.tex").unwrap().type_text(Edit::insert(0, "あ")).unwrap();
+        let index = project.index("main.tex").unwrap();
+        assert_eq!(
+            index.tokens.last().map(|t| t.end),
+            Some(project.document("main.tex").unwrap().text().len())
+        );
     }
 
     #[test]

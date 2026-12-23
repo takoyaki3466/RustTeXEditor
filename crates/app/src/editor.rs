@@ -5,10 +5,11 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior,
-    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollEvent, ShapedLine, SharedString, Style, Subscription, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, font, point, prelude::*, px, relative, size,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox,
+    HitboxBehavior, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString, Style, Subscription,
+    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, font, point, prelude::*,
+    px, relative, size,
 };
 use te_core::document::{Document, Edit};
 use te_core::lexer::Kind;
@@ -184,6 +185,11 @@ struct Rows {
     /// その行より前の段数。最後に合計が入る。
     before: Vec<u32>,
 }
+
+/// URL だけを貼り付けた。
+pub struct PastedUrl(pub Range<usize>);
+
+impl EventEmitter<PastedUrl> for Editor {}
 
 pub struct Editor {
     model: Entity<Model>,
@@ -525,7 +531,12 @@ impl Editor {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let start = self.selection.start;
             self.insert(&text, false, window, cx);
+            if let Some(url) = te_core::url::only_url(&text) {
+                let lead = text.len() - text.trim_start().len();
+                cx.emit(PastedUrl(start + lead..start + lead + url.len()));
+            }
         }
     }
 
@@ -548,6 +559,15 @@ impl Editor {
         let range = document.line_range(row.line);
         let display = Display::new(document.line(row.line), range.start, self.composing.as_ref());
         (range.start + display.to_source(at)).min(range.end)
+    }
+
+    /// 右ボタン。選んだ範囲の外なら、そこへカーソルを移す。
+    fn right_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let at = self.at_point(event.position, cx);
+        if !(self.selection.start <= at && at <= self.selection.end) {
+            self.go(at, false, window, cx);
+        }
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -724,7 +744,8 @@ impl EntityInputHandler for Editor {
             }
             _ => self.selection.clone(),
         };
-        self.replace(target, text, true, window, cx);
+        let text = self.model.read(cx).typed(target.start, text);
+        self.replace(target, &text, true, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -1220,6 +1241,7 @@ impl Render for Editor {
         .on_action(cx.listener(Self::cut))
         .on_action(cx.listener(Self::paste))
         .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+        .on_mouse_down(MouseButton::Right, cx.listener(Self::right_down))
         .on_mouse_move(cx.listener(Self::mouse_move))
         .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
         .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))

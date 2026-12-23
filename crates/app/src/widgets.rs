@@ -3,12 +3,13 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyView, App, Bounds, Context, Div, ElementId, FontWeight, HitboxBehavior, IntoElement,
+    AnyView, App, Bounds, Context, Div, ElementId, Entity, FontWeight, HitboxBehavior, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, Role,
     SharedString, Stateful, Styled, Toggled, Window, canvas, div, fill, point, prelude::*, px,
 };
 
 use crate::glass::surface;
+use crate::input::TextInput;
 use crate::theme::{Theme, alpha};
 
 const ICON_FONT: &str = "Segoe Fluent Icons";
@@ -24,6 +25,8 @@ pub mod glyph {
     pub const CLOSE: &str = "\u{E8BB}";
     pub const DOWN: &str = "\u{E70D}";
     pub const CHECK: &str = "\u{E73E}";
+    pub const SEARCH: &str = "\u{E721}";
+    pub const RIGHT: &str = "\u{E76C}";
 }
 
 pub fn icon(glyph: &'static str, size: f32) -> Div {
@@ -258,18 +261,62 @@ pub fn slider(
         )
 }
 
+/// 1行の入力欄。
+pub fn input_box(input: &Entity<TextInput>, theme: &Theme, cx: &mut App) -> Div {
+    input.update(cx, |input, _| input.set_colors(theme.sub, theme.accent));
+    div()
+        .flex_1()
+        .min_w_0()
+        .h(px(32.))
+        .px(px(10.))
+        .rounded(px(9.))
+        .bg(theme.ink(0.05))
+        .flex()
+        .items_center()
+        .child(input.clone())
+}
+
+/// 押せる行。`detail` は2行目に小さく出す。
+pub fn row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (label, detail) = (label.into(), detail.into());
+    let hover = theme.ink(0.05);
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .flex_none()
+        .px(px(12.))
+        .py(px(9.))
+        .rounded(px(10.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(div().flex_1().min_w_0().child(label).when(!detail.is_empty(), |d| {
+            d.child(div().text_color(theme.sub).text_size(px(12.)).child(detail))
+        }))
+        .child(icon(glyph::RIGHT, 10.).text_color(theme.sub))
+}
+
 /// 横に並んだ選択肢の1つ。
 pub fn segment(
     id: impl Into<ElementId>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     on: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let label = label.into();
     let hover = theme.ink(0.06);
     div()
         .id(id)
         .role(Role::RadioButton)
-        .aria_label(label)
+        .aria_label(label.clone())
         .aria_selected(on)
         .px(px(13.))
         .h(px(26.))

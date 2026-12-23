@@ -1,0 +1,459 @@
+//! テンプレートの一覧、取り込み、確認、承認、文書の作成。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{AnyElement, Context, Div, FontWeight, div, prelude::*, px};
+use te_core::engine::{self, Job, Toolchain};
+use te_core::project::Project;
+use te_core::rules::{Basis, Severity, Status};
+use te_core::template::{self, Package, Report};
+
+use super::{Root, Side};
+use crate::model::now;
+use crate::widgets::{button, link, row, switch};
+
+/// 開いているテンプレート。
+pub struct Detail {
+    package: Package,
+    report: Report,
+    /// 試しに PDF を作った結果。
+    trial: Option<Result<(), String>>,
+    trying: bool,
+}
+
+impl Root {
+    pub(super) fn render_templates(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+        let packages = &self.packages;
+        let rows = packages
+            .iter()
+            .enumerate()
+            .map(|(number, package)| {
+                let state = if package.has_errors() {
+                    "読めない所があります"
+                } else if !package.is_approved() {
+                    "確認待ち"
+                } else {
+                    ""
+                };
+                let name = if package.manifest.name.is_empty() {
+                    "名前なし".to_owned()
+                } else {
+                    package.manifest.name.clone()
+                };
+                row(("package", number), name, state, &theme)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_package(number, cx)))
+            })
+            .collect::<Vec<_>>();
+        self.panel("テンプレート", cx)
+            .child(
+                div()
+                    .id("packages")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .px(px(12.))
+                    .flex()
+                    .gap(px(16.))
+                    .child(link("import-zip", "zip を取り込む", &theme).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.pick(false, cx, |this, path, cx| this.import(path, cx));
+                        },
+                    )))
+                    .child(link("import-folder", "フォルダを取り込む", &theme).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.pick(true, cx, |this, path, cx| this.import(path, cx));
+                        }),
+                    )),
+            )
+    }
+
+    pub fn show_templates(&mut self, cx: &mut Context<Self>) {
+        self.packages = self.model.read(cx).library.list();
+        self.go_to(Side::Templates, cx);
+    }
+
+    pub fn open_package(&mut self, number: usize, cx: &mut Context<Self>) {
+        if let Some(package) = self.packages.get(number).cloned() {
+            let detail = self.detail(package, cx);
+            self.go_to(Side::Template(detail), cx);
+        }
+    }
+
+    fn detail(&self, package: Package, cx: &gpui::App) -> Detail {
+        let report = package.validate(&self.model.read(cx).library);
+        Detail { package, report, trial: None, trying: false }
+    }
+
+    pub fn import(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let library = self.model.read(cx).library.clone();
+        let work = cx.background_executor().spawn(async move { library.import(&path, now()) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| this.replace_package(result, cx));
+        })
+        .detach();
+    }
+
+    /// 読み直したテンプレートに差し替える。
+    fn replace_package(&mut self, result: std::io::Result<Package>, cx: &mut Context<Self>) {
+        match result {
+            Ok(package) => {
+                self.packages = self.model.read(cx).library.list();
+                let detail = self.detail(package, cx);
+                if matches!(self.side, Side::Template(_)) {
+                    self.side = Side::Template(detail);
+                } else {
+                    self.go_to(Side::Template(detail), cx);
+                }
+            }
+            Err(error) => self.model.update(cx, |model, cx| model.say(error.to_string(), cx)),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_template(&self, detail: &Detail, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+        let package = &detail.package;
+        let manifest = &package.manifest;
+        let approved = package.is_approved();
+        let using = self.model.read(cx).package.as_ref().is_some_and(|p| p.key() == package.key());
+        let ready = self.model.read(cx).project.is_some();
+        let mut body: Vec<AnyElement> = Vec::new();
+        for text in [&manifest.description, &manifest.usage] {
+            if !text.is_empty() {
+                body.push(div().px(px(12.)).child(text.clone()).into_any_element());
+            }
+        }
+        let heading = |text: &'static str| {
+            div()
+                .px(px(12.))
+                .pt(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(text)
+                .into_any_element()
+        };
+        let issues: Vec<_> = detail
+            .report
+            .issues
+            .iter()
+            .map(|issue| (issue.severity, format!("{}：{}", issue.place, issue.message)))
+            .chain(detail.report.cases.iter().filter_map(|case| {
+                Some((Severity::Error, format!("{}：{}", case.id, case.failure.clone()?)))
+            }))
+            .collect();
+        if !issues.is_empty() {
+            body.push(heading("直すところ"));
+            for (severity, text) in issues {
+                let color = if severity == Severity::Error { theme.danger } else { theme.warning };
+                body.push(div().px(px(12.)).text_color(color).child(text).into_any_element());
+            }
+        }
+        if !package.rules.is_empty() {
+            body.push(heading("決まり"));
+            for (number, rule) in package.rules.iter().enumerate() {
+                let on = rule.is_active();
+                let (id, name) = (
+                    rule.id.clone(),
+                    if rule.description.is_empty() {
+                        rule.id.clone()
+                    } else {
+                        rule.description.clone()
+                    },
+                );
+                let source = match (rule.basis, rule.source.is_empty()) {
+                    (Basis::Confirmed, _) => rule.source.clone(),
+                    (_, true) => "推定".to_owned(),
+                    (_, false) => format!("推定（{}）", rule.source),
+                };
+                body.push(
+                    div()
+                        .px(px(12.))
+                        .py(px(5.))
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(
+                            div().flex_1().min_w_0().child(name).child(
+                                div().text_color(theme.sub).text_size(px(12.)).child(source),
+                            ),
+                        )
+                        // 承認した後は変えない。変えると承認が外れるため。
+                        .when(!approved, |d| {
+                            d.child(
+                                switch(("rule", number), "この決まりを使う", on, &theme).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        let status =
+                                            if on { Status::Unverified } else { Status::Verified };
+                                        this.set_rule(&id, status, cx);
+                                    }),
+                                ),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
+        if let Some(result) = &detail.trial {
+            body.push(match result {
+                Ok(()) => {
+                    div().px(px(12.)).pt(px(12.)).child("PDF を作れました").into_any_element()
+                }
+                Err(message) => div()
+                    .px(px(12.))
+                    .pt(px(12.))
+                    .text_color(theme.danger)
+                    .child(message.clone())
+                    .into_any_element(),
+            });
+        }
+        let mut links: Vec<AnyElement> = Vec::new();
+        if !approved && package.has_original() {
+            let label = if detail.trying { "作成中" } else { "試しに PDF を作る" };
+            links.push(
+                link("trial", label, &theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.try_package(cx)))
+                    .into_any_element(),
+            );
+        }
+        if !approved {
+            links.push(
+                link("ask", "AI に渡す資料を書き出す", &theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.export_request(cx)))
+                    .into_any_element(),
+            );
+            links.push(
+                link("answer", "AI の答えを取り込む", &theme)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pick(true, cx, |this, path, cx| this.import_answer(path, cx));
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if approved && !package.has_original() {
+            links.push(div().child("文書を作るには、大学の配布物が要ります").into_any_element());
+        }
+        if approved && ready && !using {
+            links.push(
+                link("use", "この文書に使う", &theme)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let Side::Template(detail) = &this.side else { return };
+                        let key = detail.package.key();
+                        this.model.update(cx, |model, cx| model.use_template(Some(key), cx));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if using {
+            links.push(
+                link("unuse", "この文書に使うのをやめる", &theme)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.model.update(cx, |model, cx| model.use_template(None, cx));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let main = if !approved {
+            detail.report.passed().then(|| {
+                self.done_button("承認する")
+                    .on_click(cx.listener(|this, _, _, cx| this.approve(cx)))
+            })
+        } else if package.has_original() {
+            Some(
+                self.done_button("文書を作る")
+                    .on_click(cx.listener(|this, _, _, cx| this.create_document(cx))),
+            )
+        } else {
+            Some(button("fill", "配布物の zip を選ぶ", true, &theme).on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.pick(false, cx, |this, path, cx| this.fill(path, cx));
+                },
+            )))
+        };
+        self.panel(manifest.name.clone(), cx)
+            .child(
+                div()
+                    .id("template")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .children(body),
+            )
+            .child(
+                div()
+                    .pl(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x(px(16.))
+                            .gap_y(px(4.))
+                            .children(links),
+                    )
+                    .children(main),
+            )
+    }
+
+    fn set_rule(&mut self, id: &str, status: Status, cx: &mut Context<Self>) {
+        let Side::Template(detail) = &self.side else { return };
+        let result = template::set_status(&detail.package, id, status);
+        self.replace_package(result, cx);
+    }
+
+    pub fn approve(&mut self, cx: &mut Context<Self>) {
+        let library = self.model.read(cx).library.clone();
+        let Side::Template(detail) = &mut self.side else { return };
+        let mut package = detail.package.clone();
+        let result = library
+            .register(&mut package, &detail.report, now())
+            .and_then(|()| Package::load(&package.folder));
+        self.replace_package(result, cx);
+    }
+
+    pub fn fill(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let library = self.model.read(cx).library.clone();
+        let Side::Template(detail) = &self.side else { return };
+        let package = detail.package.clone();
+        let work =
+            cx.background_executor().spawn(async move { library.fill_original(&package, &path) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| this.replace_package(result, cx));
+        })
+        .detach();
+    }
+
+    /// 保存先の名前を決めてもらう。
+    fn ask_folder(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+    ) {
+        let start = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join("Documents");
+        let answer = cx.prompt_for_new_path(&start, Some(name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = answer.await else { return };
+            let _ = this.update(cx, |this, cx| then(this, path, cx));
+        })
+        .detach();
+    }
+
+    fn create_document(&mut self, cx: &mut Context<Self>) {
+        let Side::Template(detail) = &self.side else { return };
+        let name = detail.package.manifest.name.clone();
+        self.ask_folder(&name, cx, |this, path, cx| this.create_at(path, cx));
+    }
+
+    pub fn create_at(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Side::Template(detail) = &self.side else { return };
+        match detail.package.create_document(&path) {
+            Ok(root) => self.open_path(root, cx),
+            Err(error) => self.model.update(cx, |model, cx| model.say(error.to_string(), cx)),
+        }
+    }
+
+    fn export_request(&mut self, cx: &mut Context<Self>) {
+        let Side::Template(detail) = &self.side else { return };
+        let package = detail.package.clone();
+        let name = format!("{} AI への依頼", package.manifest.name);
+        self.ask_folder(&name, cx, move |this, path, cx| {
+            let result = this.model.read(cx).library.export_request(&package, &path);
+            let message = match result {
+                Ok(_) => {
+                    "資料を書き出しました。AI の答えは、同じフォルダの answer に入れてください"
+                        .to_owned()
+                }
+                Err(error) => error.to_string(),
+            };
+            this.model.update(cx, |model, cx| model.say(message, cx));
+        });
+    }
+
+    pub fn import_answer(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Side::Template(detail) = &self.side else { return };
+        let result = self.model.read(cx).library.import_answer(&detail.package, &path, now());
+        self.replace_package(result, cx);
+    }
+
+    /// 一時フォルダに文書を作り、PDF になるか確かめる。外部プログラムは動かさない。
+    pub fn try_package(&mut self, cx: &mut Context<Self>) {
+        let tex = self.model.read(cx).settings.tex.clone();
+        let Side::Template(detail) = &mut self.side else { return };
+        if detail.trying {
+            return;
+        }
+        detail.trying = true;
+        detail.trial = None;
+        let package = detail.package.clone();
+        let key = package.key();
+        let work = cx.background_executor().spawn(async move {
+            let folder = std::env::temp_dir().join(format!(
+                "texeditor-trial-{}-{}",
+                std::process::id(),
+                now()
+            ));
+            let result = trial(&package, &folder, tex.as_deref());
+            let _ = std::fs::remove_dir_all(&folder);
+            result
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Side::Template(detail) = &mut this.side
+                    && detail.package.key() == key
+                {
+                    detail.trying = false;
+                    detail.trial = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[doc(hidden)]
+    pub fn trial_result(&self) -> Option<bool> {
+        let Side::Template(detail) = &self.side else { return None };
+        detail.trial.as_ref().map(Result::is_ok)
+    }
+}
+
+fn trial(
+    package: &Package,
+    folder: &std::path::Path,
+    tex: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let root = package.create_document(folder).map_err(|error| error.to_string())?;
+    let project = Project::open(&root).map_err(|error| error.to_string())?;
+    let recipe = package.recipe(None).ok_or("使う TeX がわかりません")?;
+    let root = project.root().ok_or("最初に読むファイルがわかりません")?.to_owned();
+    let job = Job { folder: project.folder.clone(), root, recipe, tools: Toolchain::detect(tex) };
+    let outcome = engine::run(&job, &Arc::default()).map_err(|error| error.to_string())?;
+    if outcome.success() {
+        return Ok(());
+    }
+    let messages = te_core::texlog::parse(&outcome.log);
+    let first = messages.iter().find(|message| message.severity == Severity::Error);
+    Err(first.map_or("PDF を作れませんでした".to_owned(), |message| message.text.clone()))
+}

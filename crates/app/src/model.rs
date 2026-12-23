@@ -11,8 +11,11 @@ use gpui::{App, AppContext, Context, Entity, EventEmitter, Task};
 use te_core::diagnostics::{self, Diagnostic};
 use te_core::document::Edit;
 use te_core::engine::{self, Job, Outcome, Recipe, Toolchain};
+use te_core::fixes::Context as Rules;
 use te_core::project::{Project, SaveError};
-use te_core::rules::{Facts, Profile, Severity};
+use te_core::rules::{Facts, Profile, Punctuation, Severity};
+use te_core::synctex::{self, Sync};
+use te_core::template::{Library, Package};
 use te_core::texlog;
 
 use crate::pdf::Pdf;
@@ -27,11 +30,14 @@ pub enum Event {
     /// 表示するファイルを変えた、または場所へ移った。
     Jump(Option<Range<usize>>),
     PdfChanged,
+    /// PDF のこの場所を見せる。
+    Reveal(synctex::Place),
 }
 
 /// 表示中の PDF と、作ったときの本文。
 pub struct Built {
     pub pdf: Pdf,
+    pub sync: Option<Arc<Sync>>,
     revisions: Option<BTreeMap<String, u64>>,
 }
 
@@ -39,6 +45,11 @@ pub struct Model {
     paths: Paths,
     pub settings: Settings,
     pub project: Option<Project>,
+    pub library: Library,
+    /// 文書に使っているテンプレート。
+    pub package: Option<Package>,
+    /// テンプレートの原本の本文。変更禁止の部分と比べる。
+    originals: BTreeMap<String, String>,
     pub profile: Profile,
     pub facts: Facts,
     /// ソースに出しているファイル。
@@ -51,7 +62,13 @@ pub struct Model {
     pub log: String,
     /// 画面の下に1行で出す知らせ。
     pub notice: Option<String>,
+    /// 知らせの横に、取り消す操作を出す。
+    pub can_revert: bool,
+    /// 直す前のページ数と問題の数。
+    before: Option<(usize, usize)>,
     run: u64,
+    /// 本文が変わり、まだ調べ直していない。見つけた場所はずれているおそれがある。
+    unchecked: bool,
     recheck: Option<Task<()>>,
 }
 
@@ -60,10 +77,14 @@ impl EventEmitter<Event> for Model {}
 impl Model {
     pub fn new(paths: Paths, cx: &mut App) -> Entity<Self> {
         let settings = paths.load();
+        let library = Library::new(template_folders(&paths));
         cx.new(|_| Self {
             paths,
             settings,
             project: None,
+            library,
+            package: None,
+            originals: BTreeMap::new(),
             profile: Profile::default(),
             facts: Facts::default(),
             current: String::new(),
@@ -74,7 +95,10 @@ impl Model {
             building: None,
             log: String::new(),
             notice: None,
+            can_revert: false,
+            before: None,
             run: 0,
+            unchecked: false,
             recheck: None,
         })
     }
@@ -87,6 +111,7 @@ impl Model {
 
     pub fn say(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.notice = Some(message.into());
+        self.can_revert = false;
         cx.notify();
     }
 
@@ -113,6 +138,7 @@ impl Model {
                 self.notice = None;
                 self.log.clear();
                 self.project = Some(project);
+                self.load_template();
                 self.check();
                 self.load_old_pdf(cx);
                 self.remember();
@@ -133,6 +159,209 @@ impl Model {
         if known {
             self.show(&last.file, Some(last.cursor..last.cursor), cx);
         }
+    }
+
+    // ---- テンプレート ----
+
+    fn load_template(&mut self) {
+        let key = self.project.as_ref().and_then(|p| p.settings.template.clone());
+        self.package = key.as_deref().and_then(|key| self.library.find(key));
+        self.profile = match &self.package {
+            Some(package) => self.library.profile(package),
+            None => Profile::default(),
+        };
+        self.originals.clear();
+        if key.is_some() && self.package.is_none() {
+            self.notice = Some("この文書のテンプレートがありません".into());
+        }
+        let (Some(project), Some(package)) = (&self.project, &self.package) else { return };
+        for (path, file) in &project.files {
+            let bytes = std::fs::read(package.original().join(path));
+            if let Some(text) = bytes.ok().and_then(|b| file.document.encoding().decode(&b)) {
+                self.originals.insert(path.clone(), text);
+            }
+        }
+    }
+
+    /// 開いている文書に使うテンプレートを変える。
+    pub fn use_template(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        self.change_project(cx, |settings| settings.template = key);
+        self.load_template();
+        self.check();
+        cx.notify();
+    }
+
+    pub fn change_project(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut te_core::project::Settings),
+    ) {
+        let Some(project) = &mut self.project else { return };
+        change(&mut project.settings);
+        if let Err(error) = project.save_settings() {
+            log::error!("文書の設定を保存できない: {error}");
+            self.say("文書の設定を保存できません", cx);
+        }
+        self.check();
+        cx.notify();
+    }
+
+    pub fn with_rules<T>(&self, run: impl FnOnce(&Rules<'_>) -> T) -> Option<T> {
+        let original = |path: &str| self.originals.get(path).cloned();
+        Some(run(&Rules {
+            project: self.project.as_ref()?,
+            profile: &self.profile,
+            facts: &self.facts,
+            original: &original,
+        }))
+    }
+
+    /// 使うエンジン。文書の設定、テンプレート、ソースからの推定の順。
+    pub fn engine(&self) -> Option<String> {
+        let project = self.project.as_ref()?;
+        let guess = || {
+            let text = project.document(project.root()?)?.text();
+            engine::guess(text).map(str::to_owned)
+        };
+        let package = self.package.as_ref().and_then(|p| p.manifest.engines.first().cloned());
+        project.settings.engine.clone().or(package).or_else(guess)
+    }
+
+    /// 外部プログラムの許可を結び付ける名前。
+    pub fn permission_key(&self) -> String {
+        self.package.as_ref().map_or_else(|| "document".to_owned(), Package::key)
+    }
+
+    pub fn allows_programs(&self) -> bool {
+        let allowed = self.project.as_ref().and_then(|p| p.settings.shell_escape_for.clone());
+        allowed.as_deref() == Some(&self.permission_key())
+    }
+
+    /// 外部プログラムの実行が要る文書か。
+    pub fn needs_programs(&self) -> bool {
+        self.facts.packages.iter().any(|name| name == "minted")
+            || self.package.as_ref().is_some_and(|p| !p.manifest.shell_escape.is_empty())
+    }
+
+    // ---- 確認した変更 ----
+
+    /// 確認の済んだ変更を加え、前の内容を記録する。
+    pub fn apply(
+        &mut self,
+        edits: BTreeMap<String, Vec<Edit>>,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let count = self.problems().len();
+        let Some(project) = &mut self.project else { return false };
+        let before: Vec<(String, Vec<u8>)> = edits
+            .keys()
+            .filter_map(|path| Some((path.clone(), project.document(path)?.to_bytes().ok()?)))
+            .collect();
+        if let Err(error) = project.apply(edits, label) {
+            log::error!("変更できない: {error}");
+            self.say("ソースが変わったため、変更しませんでした", cx);
+            return false;
+        }
+        if let Err(error) = project.record(label, now(), &before) {
+            log::error!("変更を記録できない: {error}");
+        }
+        self.before = self.built.as_ref().map(|built| (built.pdf.pages.len(), count));
+        self.notice = None;
+        self.check();
+        self.rescue(count);
+        cx.notify();
+        true
+    }
+
+    /// 直したことで問題が増えていたら、知らせて取り消せるようにする。
+    fn rescue(&mut self, before: usize) {
+        let after = self.problems().len();
+        if after > before {
+            self.notice = Some(format!("この変更で、問題が {} 件増えました", after - before));
+            self.can_revert = true;
+        }
+    }
+
+    pub fn revert(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.can_revert = false;
+        if let Some(at) = self.undo(false, cx) {
+            let current = self.current.clone();
+            self.check();
+            self.show(&current, Some(at..at), cx);
+        }
+    }
+
+    /// 直した後の PDF を、前と比べる。
+    fn compare(&mut self, pages: usize, cx: &mut Context<Self>) {
+        let Some((old_pages, old_count)) = self.before.take() else { return };
+        let count = self.problems().len();
+        if old_pages != pages {
+            self.say(format!("PDF が {old_pages} ページから {pages} ページになりました"), cx);
+            self.can_revert = true;
+        } else if count > old_count {
+            self.rescue(old_count);
+        }
+    }
+
+    // ---- ソースと PDF の行き来 ----
+
+    /// カーソルの行を、PDF で見せる。
+    pub fn find_in_pdf(&mut self, cx: &mut Context<Self>) {
+        let place = (|| {
+            let project = self.project.as_ref()?;
+            let document = project.document(&self.current)?;
+            let line = document.line_of(self.cursor.min(document.text().len()));
+            let path = project.folder.join(&self.current);
+            self.built.as_ref()?.sync.as_ref()?.forward(&path.to_string_lossy(), line)
+        })();
+        match place {
+            Some(place) => cx.emit(Event::Reveal(place)),
+            None => self.say("この行は PDF にありません", cx),
+        }
+    }
+
+    /// PDF の場所（ページと、1/72 インチ単位の位置）に当たるソースへ移る。
+    pub fn find_in_source(&mut self, page: usize, x: f64, y: f64, cx: &mut Context<Self>) {
+        let found = (|| {
+            let project = self.project.as_ref()?;
+            let sync = self.built.as_ref()?.sync.clone()?;
+            let (path, line) = sync.inverse(page, x, y)?;
+            let file = project
+                .files
+                .keys()
+                .find(|file| synctex::key(&project.folder.join(file)) == path)?
+                .clone();
+            let document = project.document(&file)?;
+            let at = document.line_range(line.min(document.line_count() - 1)).start;
+            Some((file, at))
+        })();
+        match found {
+            Some((file, at)) => self.show(&file, Some(at..at), cx),
+            None => self.say("この場所に当たるソースが見つかりません", cx),
+        }
+    }
+
+    /// 文字コードを決めて読み直す。
+    pub fn decide_encoding(
+        &mut self,
+        file: &str,
+        encoding: te_core::encoding::Encoding,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = &mut self.project else { return };
+        if let Err(error) = project.load(file, Some(encoding)) {
+            log::error!("読み直せない: {error}");
+        }
+        project.undecided.retain(|(path, _)| path != file);
+        project.settings.encodings.insert(file.to_owned(), encoding.name().to_owned());
+        let path =
+            project.root().map_or_else(|| project.folder.join(file), |r| project.folder.join(r));
+        if project.save_settings().is_ok() && project.undecided.is_empty() {
+            self.open(&path, cx);
+        }
+        cx.notify();
     }
 
     fn remember(&mut self) {
@@ -173,6 +402,38 @@ impl Model {
 
     // ---- 編集 ----
 
+    /// 入力された文字。設定していれば、句読点を文書の形に直す。
+    pub fn typed(&self, at: usize, text: &str) -> String {
+        let style = self.punctuation();
+        let (true, Some(style), Some(project)) =
+            (self.settings.convert_typed, style, &self.project)
+        else {
+            return text.to_owned();
+        };
+        // 数式・コード・コメントの中では変えない。
+        let plain = project.document(&self.current).is_some_and(|document| {
+            let line = document.line_of(at.min(document.text().len()));
+            let start = document.line_range(line).start;
+            let before = &document.text()[start..at.min(document.text().len())];
+            !before.replace("\\%", "").contains('%') && before.matches('$').count() % 2 == 0
+        });
+        let coded = project.index(&self.current).is_some_and(|index| {
+            index.ancestor(index.environment_at(at), te_core::index::is_code).is_some()
+        });
+        if plain && !coded {
+            te_core::punctuation::convert_typed(text, style)
+        } else {
+            text.to_owned()
+        }
+    }
+
+    /// 文書の句読点の形。テンプレートの決まりを、文書の設定より優先する。
+    pub fn punctuation(&self) -> Option<Punctuation> {
+        let ruled = self.profile.punctuation(&self.facts).and_then(|(style, _)| style);
+        let chosen = self.project.as_ref().and_then(|p| p.settings.punctuation.clone());
+        ruled.or_else(|| Punctuation::parse(&chosen?))
+    }
+
     pub fn edit(&mut self, edit: Edit, typing: bool, cx: &mut Context<Self>) {
         let current = self.current.clone();
         let Some(document) = self.project.as_mut().and_then(|p| p.document_mut(&current)) else {
@@ -186,6 +447,7 @@ impl Model {
             log::error!("編集できない: {error}");
             return;
         }
+        self.notice = None;
         let moved = document.line_count() as isize - before as isize;
         self.shift(line, moved);
         self.later(cx);
@@ -213,6 +475,7 @@ impl Model {
     }
 
     fn later(&mut self, cx: &mut Context<Self>) {
+        self.unchecked = true;
         self.recheck = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(QUIET).await;
             let _ = this.update(cx, |this, cx| {
@@ -223,18 +486,26 @@ impl Model {
     }
 
     pub fn check(&mut self) {
+        self.unchecked = false;
         let Some(project) = &mut self.project else { return };
         project.refresh();
-        self.facts = diagnostics::facts(project, None);
+        let engine = project.settings.engine.clone();
+        let first = self.package.as_ref().and_then(|p| p.manifest.engines.first().cloned());
+        self.facts = diagnostics::facts(project, engine.or(first).as_deref());
         project.set_syntax(self.profile.syntax(&self.facts));
         self.found = diagnostics::check(project, &self.profile, &self.facts);
+        let kept = self.with_rules(|rules| rules.check_protected()).unwrap_or_default();
+        self.found.extend(kept);
     }
 
     /// 重い順。同じことを静的な検査とコンパイルの両方で見つけたら、1つにする。
     pub fn problems(&self) -> Vec<Diagnostic> {
+        // いまの本文で作った PDF があれば、幅の推定より実際の結果を信じる。
+        let measured = self.built.is_some() && !self.is_stale() && self.run > 0;
         let mut all: Vec<Diagnostic> =
             self.found
                 .iter()
+                .filter(|found| !(measured && found.rule == "overfull-table"))
                 .chain(self.compiled.iter().filter(|d| {
                     !self.found.iter().any(|f| f.message == d.message && f.file == d.file)
                 }))
@@ -243,6 +514,17 @@ impl Model {
                 .collect();
         all.sort_by_key(|found| found.severity as u8);
         all
+    }
+
+    /// 問題の直し方。本文が変わって場所がずれた問題には、出さない。
+    pub fn fixes(&self, problem: &Diagnostic) -> Vec<te_core::fixes::Fix> {
+        let same = |other: &&Diagnostic| {
+            (&other.rule, &other.message, &other.file, &other.span)
+                == (&problem.rule, &problem.message, &problem.file, &problem.span)
+        };
+        let now = self.found.iter().chain(&self.compiled).find(same);
+        let Some(now) = now.filter(|_| !self.unchecked) else { return Vec::new() };
+        self.with_rules(|rules| rules.fixes(now)).unwrap_or_default()
     }
 
     // ---- 保存と PDF ----
@@ -287,12 +569,16 @@ impl Model {
         let Some(root) = project.root().map(str::to_owned) else {
             return self.say("最初に読むファイルを選んでください", cx);
         };
-        let text = project.document(&root).map(|d| d.text()).unwrap_or_default();
-        let engine = project.settings.engine.clone().or(engine::guess(text).map(str::to_owned));
+        let engine = self.engine();
         let Some(engine) = engine else {
             return self.say("使う TeX を設定で選んでください", cx);
         };
-        let recipe = Recipe::new(&engine);
+        let mut recipe = self
+            .package
+            .as_ref()
+            .and_then(|package| package.recipe(Some(&engine)))
+            .unwrap_or_else(|| Recipe::new(&engine));
+        recipe.shell_escape = self.allows_programs();
         let job = Job { folder: project.folder.clone(), root, recipe, tools: Toolchain::default() };
         let chosen = self.settings.tex.clone();
         let revisions = revisions(project);
@@ -308,7 +594,9 @@ impl Model {
                     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
                     // ほかのアプリで開いていて置けなくても、画面には出す。
                     let placed = engine::publish(&job, path).is_ok();
-                    Some((Pdf::load(&bytes).map_err(|error| error.to_string())?, placed))
+                    let sync = outcome.synctex.as_deref().and_then(|path| Sync::load(path).ok());
+                    let pdf = Pdf::load(&bytes).map_err(|error| error.to_string())?;
+                    Some((pdf, sync.map(Arc::new), placed))
                 }
                 None => None,
             };
@@ -324,7 +612,7 @@ impl Model {
 
     fn built(
         &mut self,
-        result: Result<(Outcome, Option<(Pdf, bool)>), String>,
+        result: Result<(Outcome, Option<Made>), String>,
         revisions: BTreeMap<String, u64>,
         cx: &mut Context<Self>,
     ) {
@@ -339,8 +627,10 @@ impl Model {
                 }
                 self.log = outcome.log;
                 match pdf {
-                    Some((pdf, placed)) => {
-                        self.built = Some(Built { pdf, revisions: Some(revisions) });
+                    Some((pdf, sync, placed)) => {
+                        let pages = pdf.pages.len();
+                        self.built = Some(Built { pdf, sync, revisions: Some(revisions) });
+                        self.compare(pages, cx);
                         if !placed {
                             self.say("PDF のファイルが使用中のため、置き換えられません", cx);
                         }
@@ -373,15 +663,19 @@ impl Model {
             .all(|file| time(project.folder.join(file)).is_some_and(|written| written <= made));
         let revisions = fresh.then(|| revisions(project));
         let folder = project.folder.clone();
+        let sync = root.rsplit('/').next().unwrap_or(root).rsplit_once('.').map(|(stem, _)| {
+            project.folder.join(te_core::project::DATA).join(format!("build/{stem}.synctex.gz"))
+        });
         let work = cx.background_executor().spawn(async move {
-            std::fs::read(path).ok().and_then(|bytes| Pdf::load(&bytes).ok())
+            let pdf = std::fs::read(path).ok().and_then(|bytes| Pdf::load(&bytes).ok())?;
+            Some((pdf, sync.and_then(|path| Sync::load(&path).ok()).map(Arc::new)))
         });
         cx.spawn(async move |this, cx| {
-            let Some(pdf) = work.await else { return };
+            let Some((pdf, sync)) = work.await else { return };
             let _ = this.update(cx, |this, cx| {
                 let same = this.project.as_ref().is_some_and(|p| p.folder == folder);
                 if same && this.built.is_none() {
-                    this.built = Some(Built { pdf, revisions });
+                    this.built = Some(Built { pdf, sync, revisions });
                     cx.emit(Event::PdfChanged);
                     cx.notify();
                 }
@@ -397,6 +691,28 @@ impl Model {
             _ => false,
         }
     }
+}
+
+type Made = (Pdf, Option<Arc<Sync>>, bool);
+
+/// 利用者の置き場所を先に、同梱のものを後に見る。
+fn template_folders(paths: &Paths) -> Vec<PathBuf> {
+    let mut folders = vec![paths.templates.clone()];
+    if let Some(folder) =
+        std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()))
+    {
+        folders.push(folder.join("templates"));
+    }
+    // 開発中は、ソースの中のものを使う。
+    #[cfg(debug_assertions)]
+    folders.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates"));
+    folders
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
 }
 
 fn revisions(project: &Project) -> BTreeMap<String, u64> {

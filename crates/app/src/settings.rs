@@ -76,6 +76,8 @@ impl Settings {
 pub struct Paths {
     pub settings: PathBuf,
     pub log: PathBuf,
+    /// 利用者が取り込んだテンプレート。
+    pub templates: PathBuf,
 }
 
 impl Paths {
@@ -86,7 +88,11 @@ impl Paths {
                 .map_or_else(std::env::temp_dir, PathBuf::from)
                 .join("RustTexEditor")
         });
-        Self { settings: folder.join("settings.toml"), log: folder.join("error.log") }
+        Self {
+            settings: folder.join("settings.toml"),
+            log: folder.join("error.log"),
+            templates: folder.join("templates"),
+        }
     }
 
     pub fn load(&self) -> Settings {
