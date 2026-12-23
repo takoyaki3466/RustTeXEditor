@@ -53,6 +53,10 @@ impl Grid {
         }
     }
 
+    pub(super) fn width_side(&self) -> Side {
+        Side::Width(self.file.clone(), self.number, self.revision)
+    }
+
     fn cell(&self) -> &str {
         self.table
             .rows
@@ -276,7 +280,8 @@ impl Root {
                 ))
             })
         };
-        let (last_row, last_column) = (table.rows.len() - 1, table.columns.len() - 1);
+        let (last_row, last_column) =
+            (table.rows.len().saturating_sub(1), table.columns.len().saturating_sub(1));
         let row_actions = table.fixed_rows.is_none().then(|| {
             [
                 action("上に追加", Some(Change::InsertRow(row))),
@@ -305,7 +310,7 @@ impl Root {
         let align = table.columns.get(column).and_then(|column| column.align());
         let aligns = [(Align::Left, "左"), (Align::Center, "中央"), (Align::Right, "右")];
         let number = grid.number;
-        let file = grid.file.clone();
+        let (file, revision) = (grid.file.clone(), grid.revision);
         self.panel("表を編集", cx)
             .child(
                 div()
@@ -379,7 +384,7 @@ impl Root {
                     )))
                     .child(link("width", "幅を収める", &theme).on_click(cx.listener(
                         move |this, _, _, cx| {
-                            this.go_to(Side::Width(file.clone(), number), cx);
+                            this.go_to(Side::Width(file.clone(), number, revision), cx);
                         },
                     )))
                     .child(div().flex_1())

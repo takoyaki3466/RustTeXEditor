@@ -304,7 +304,7 @@ impl Context<'_> {
         };
         let text = document.text();
         let newline = document.newline();
-        let environment = &index.environments[number];
+        let Some(environment) = index.environments.get(number) else { return Vec::new() };
         let table = table::read(text, &index, number);
         let mut allowed: Vec<TableFix> = vec![
             TableFix::Wrap,

@@ -435,6 +435,12 @@ impl Root {
     }
 
     #[doc(hidden)]
+    pub fn package_name(&self) -> Option<&str> {
+        let Side::Template(detail) = &self.side else { return None };
+        Some(&detail.package.manifest.name)
+    }
+
+    #[doc(hidden)]
     pub fn has_packages(&self) -> bool {
         !self.packages.is_empty()
     }

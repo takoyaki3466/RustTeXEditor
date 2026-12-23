@@ -95,8 +95,8 @@ enum Side {
     Changes(Proposal),
     Form(form::Form),
     Grid(Grid),
-    /// 表の幅を収める直し方。ファイルと環境の番号。
-    Width(String, usize),
+    /// 表の幅を収める直し方。ファイル、環境の番号、開いたときの本文の番号。
+    Width(String, usize, u64),
     Search,
     Templates,
     Template(Detail),
@@ -135,6 +135,8 @@ pub struct Root {
     menu: Option<(Point<Pixels>, Vec<MenuItem>)>,
     query: Entity<TextInput>,
     kind: usize,
+    /// 起動したときに戻す画面。
+    view: String,
     packages: Vec<Package>,
     /// 貼り付けたばかりの URL。
     pasted: Option<Range<usize>>,
@@ -157,6 +159,8 @@ impl Root {
                 window.on_next_frame(move |_, _| _ = std::fs::write(report, "1"));
             });
         }
+        let settings = &model.read(cx).settings;
+        let (view, model_kind) = (settings.view.clone(), changes::known_kind(settings.kind));
         let query = cx.new(|cx| TextInput::new("", cx));
         let typed = cx.observe(&query, |_, _, cx| cx.notify());
         let pasted = cx.subscribe(&editor, |this, _, PastedUrl(span), cx| {
@@ -188,12 +192,25 @@ impl Root {
                 this.back.clear();
                 this.pasted = None;
                 this.limit = PAGE;
+                // 前に閉じたときの画面は、起動して最初に開いた文書にだけ戻す。
+                let view = std::mem::take(&mut this.view);
+                if !undecided {
+                    match view.as_str() {
+                        "search" => this.go_to(Side::Search, cx),
+                        "problems" => this.go_to(Side::Problems, cx),
+                        "options" => this.go_to(Side::Options, cx),
+                        "templates" => this.show_templates(cx),
+                        _ => {}
+                    }
+                }
                 let name = model.read(cx).name();
                 window.set_window_title(&format!("{name} - {NAME}"));
             }
         });
         let leaving = model.clone();
+        let root = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
+            let _ = root.update(cx, |this, cx| this.remember_view(cx));
             // 保存できないうちは閉じない（知らせを出す）。
             leaving.update(cx, |model, cx| {
                 if model.project.is_some() && !model.save(cx) {
@@ -223,7 +240,8 @@ impl Root {
             back: Vec::new(),
             menu: None,
             query,
-            kind: 0,
+            kind: model_kind,
+            view,
             packages: Vec::new(),
             pasted: None,
             sliding: false,
@@ -255,6 +273,33 @@ impl Root {
         };
         self.limit = PAGE;
         cx.notify();
+    }
+
+    /// 画面の名前。
+    pub fn screen(&self) -> &'static str {
+        match &self.side {
+            Side::Pdf => "pdf",
+            Side::Problems => "problems",
+            Side::Problem(_) => "problem",
+            Side::Changes(_) => "changes",
+            Side::Form(_) => "form",
+            Side::Grid(_) => "grid",
+            Side::Width(..) => "width",
+            Side::Search => "search",
+            Side::Templates => "templates",
+            Side::Template(_) => "template",
+            Side::Options => "options",
+            Side::Encodings => "encodings",
+            Side::Log => "log",
+        }
+    }
+
+    pub fn remember_view(&self, cx: &mut Context<Self>) {
+        let (view, kind) = (self.screen().to_owned(), self.kind);
+        self.model.update(cx, |model, _| {
+            model.settings.view = view;
+            model.settings.kind = kind;
+        });
     }
 
     /// PDF に戻り、続けてソースに入力できるようにする。
@@ -1034,7 +1079,9 @@ impl Root {
             Side::Changes(proposal) => self.render_changes(proposal, cx).into_any_element(),
             Side::Form(form) => self.render_form(form, cx).into_any_element(),
             Side::Grid(grid) => self.render_grid(grid, cx).into_any_element(),
-            Side::Width(file, number) => self.render_width(file, *number, cx).into_any_element(),
+            Side::Width(file, number, revision) => {
+                self.render_width(file, *number, *revision, cx).into_any_element()
+            }
             Side::Search => self.render_search(cx).into_any_element(),
             Side::Templates => self.render_templates(cx).into_any_element(),
             Side::Template(detail) => self.render_template(detail, cx).into_any_element(),
@@ -1218,24 +1265,6 @@ impl Render for Root {
 /// 通し確認から、画面の状態を見て操作するためのもの。
 #[doc(hidden)]
 impl Root {
-    pub fn screen(&self) -> &'static str {
-        match &self.side {
-            Side::Pdf => "pdf",
-            Side::Problems => "problems",
-            Side::Problem(_) => "problem",
-            Side::Changes(_) => "changes",
-            Side::Form(_) => "form",
-            Side::Grid(_) => "grid",
-            Side::Width(..) => "width",
-            Side::Search => "search",
-            Side::Templates => "templates",
-            Side::Template(_) => "template",
-            Side::Options => "options",
-            Side::Encodings => "encodings",
-            Side::Log => "log",
-        }
-    }
-
     pub fn show_problems(&mut self, cx: &mut Context<Self>) {
         self.go_to(Side::Problems, cx);
     }
@@ -1246,6 +1275,12 @@ impl Root {
         self.jump(&problem, cx);
         self.go_to(Side::Problem(problem), cx);
         true
+    }
+
+    pub fn show_width(&mut self, cx: &mut Context<Self>) {
+        let Side::Grid(grid) = &self.side else { panic!("表が出ていない") };
+        let side = grid.width_side();
+        self.go_to(side, cx);
     }
 
     pub fn show_options(&mut self, cx: &mut Context<Self>) {

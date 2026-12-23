@@ -51,6 +51,11 @@ impl Proposal {
 
 const KINDS: [&str; 8] = ["見出し", "図", "表", "数式", "ラベル", "URL", "コード", "ファイル"];
 
+/// 一覧にない番号は、最初の種類にする。
+pub(super) fn known_kind(kind: usize) -> usize {
+    if kind < KINDS.len() { kind } else { 0 }
+}
+
 struct Hit {
     label: String,
     detail: String,
@@ -295,11 +300,17 @@ impl Root {
         &self,
         file: &str,
         environment: usize,
+        revision: u64,
         cx: &mut Context<Self>,
     ) -> Div {
-        let fixes = self
-            .model
-            .read(cx)
+        let model = self.model.read(cx);
+        let document = model.project.as_ref().and_then(|project| project.document(file));
+        // 本文が変わっていれば、番号が別の表を指すおそれがある。
+        if document.is_none_or(|document| document.revision() != revision) {
+            let message = "ソースが変わりました。もう一度開いてください";
+            return self.panel("表の幅を収める", cx).child(div().px(px(12.)).child(message));
+        }
+        let fixes = model
             .with_rules(|rules| {
                 let mut fixes = rules.table_fixes(file, environment);
                 fixes.retain(|fix| rules.allows(&fix.edits).is_ok());

@@ -136,6 +136,14 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     let root = folder.join("文書/main.tex");
     driver.model(cx, |model, cx| model.open(&root, cx));
     until("文書が開く", 10, cx, |cx| driver.model(cx, |model, _| model.project.is_some())).await;
+    // 前に閉じたときの画面に戻る。
+    assert_eq!(driver.screen(cx), "search");
+    driver.with(cx, |root, _, cx| root.remember_view(cx));
+    assert_eq!(
+        driver.model(cx, |model, _| (model.settings.view.clone(), model.settings.kind)),
+        ("search".into(), 2)
+    );
+    driver.key("escape", cx);
     driver.model(cx, |model, cx| model.show("report.tex", Some(0..0), cx));
     if tex {
         driver.build(cx).await;
@@ -226,6 +234,34 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     let text = driver.text("report.tex", cx);
     assert!(!driver.text("main.tex", cx).contains("{caption}"), "題の形が変わるパッケージを足した");
     assert!(text.contains("width=0.4\\linewidth") && text.contains("入力画像の例"), "{text}");
+
+    // 幅の画面を出したまま表が消えても、落ちず、ほかの表に触れない。
+    driver.go("初期 & 100", cx);
+    pause(cx, 60).await;
+    driver.with(cx, |root, window, cx| {
+        root.edit_table(window, cx);
+        root.show_width(cx);
+    });
+    let kept = driver.text("report.tex", cx);
+    let all = te_core::document::Edit::new(0..kept.len(), "");
+    driver.model(cx, |model, cx| model.edit(all, false, cx));
+    pause(cx, 100).await;
+    assert_eq!(driver.screen(cx), "width");
+    driver.model(cx, |model, cx| model.undo(false, cx));
+    assert_eq!(driver.text("report.tex", cx), kept);
+    driver.key("escape", cx);
+    driver.key("escape", cx);
+
+    // 中身のない表も開ける。
+    let empty = te_core::document::Edit::insert(0, "\\begin{tabular}{cc}\\end{tabular}\n");
+    driver.model(cx, |model, cx| {
+        model.edit(empty, false, cx);
+        model.show("report.tex", Some(3..3), cx);
+    });
+    driver.with(cx, |root, window, cx| root.edit_table(window, cx));
+    pause(cx, 100).await;
+    driver.model(cx, |model, cx| model.undo(false, cx));
+    driver.key("escape", cx);
 
     // 表の編集。
     driver.go("初期 & 100", cx);
@@ -331,7 +367,10 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     }
     let source = folder.join("配布");
     driver.with(cx, |root, _, cx| root.import(source, cx));
-    until("取り込みが終わる", 20, cx, |cx| driver.screen(cx) == "template").await;
+    until("取り込みが終わる", 20, cx, |cx| {
+        driver.with(cx, |root, _, _| root.package_name() == Some("配布"))
+    })
+    .await;
     driver.shot("24-template", cx).await;
     if tex {
         driver.with(cx, |root, _, cx| root.try_package(cx));
@@ -437,8 +476,11 @@ fn main() {
         log: data.join("error.log"),
         templates: data.join("templates"),
     };
-    std::fs::write(&paths.settings, "theme = \"light\"\nwindow = [40.0, 30.0, 1440.0, 900.0]\n")
-        .unwrap();
+    std::fs::write(
+        &paths.settings,
+        "theme = \"light\"\nwindow = [40.0, 30.0, 1440.0, 900.0]\nview = \"search\"\nkind = 2\n",
+    )
+    .unwrap();
     let hook = std::panic::take_hook();
     let shown = folder.clone();
     // 画面の処理の中で失敗しても、窓を残さず、失敗として終わる。
