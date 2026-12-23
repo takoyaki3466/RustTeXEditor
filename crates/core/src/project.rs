@@ -167,7 +167,7 @@ impl Project {
         for (path, size) in found {
             let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
             match extension.as_deref() {
-                Some("tex" | "ltx") => {
+                Some("tex" | "ltx" | "sty" | "cls") => {
                     seen.insert(path.clone());
                     if !self.files.contains_key(&path) {
                         if size > MAX_TEXT {
@@ -278,6 +278,7 @@ impl Project {
         self.files
             .iter()
             .filter(|(path, file)| file.index.class.is_some() && !included.contains(*path))
+            .filter(|(path, _)| !is_style(path))
             .map(|(path, _)| path.clone())
             .collect()
     }
@@ -328,6 +329,18 @@ impl Project {
         }
         for call in &index.images {
             add(call, 0, RelationKind::Image, &["", "pdf", "png", "jpg", "jpeg", "eps"]);
+        }
+        if let Some(name) = index.class.as_ref().and_then(|class| class.required(0))
+            && let Some(target) = self.resolve(&text[name.span.clone()], &["cls"])
+        {
+            found.push(Relation {
+                from: path.to_owned(),
+                span: name.outer(),
+                written: text[name.span.clone()].to_owned(),
+                name_span: name.span.clone(),
+                target: Some(target),
+                kind: RelationKind::Style,
+            });
         }
         for package in &index.packages {
             if let Some(target) = self.resolve(&package.name, &["sty"]) {
@@ -392,6 +405,24 @@ impl Project {
             self.visit(root, &mut order);
         }
         order
+    }
+
+    /// 文書が使う、手元のスタイルファイル。
+    pub fn styles(&self) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut next = self.reachable();
+        while let Some(path) = next.pop() {
+            for relation in self.relations_of(&path) {
+                if let (RelationKind::Style, Some(target)) = (relation.kind, relation.target)
+                    && !found.contains(&target)
+                {
+                    next.push(target.clone());
+                    found.push(target);
+                }
+            }
+        }
+        found.sort();
+        found
     }
 
     fn visit(&self, path: &str, order: &mut Vec<String>) {
@@ -637,6 +668,10 @@ fn walk(root: &Path, folder: &Path, found: &mut Vec<(String, u64)>) -> io::Resul
     }
     found.sort();
     Ok(())
+}
+
+pub fn is_style(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, e)| matches!(&*e.to_ascii_lowercase(), "sty" | "cls"))
 }
 
 fn kind_of(extension: &str) -> AssetKind {

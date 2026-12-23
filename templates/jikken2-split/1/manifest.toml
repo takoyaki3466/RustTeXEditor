@@ -1,0 +1,18 @@
+schema = 1
+id = "jikken2-split"
+name = "2年実験（分割）"
+version = "1"
+description = "本文を2つのファイルに分けて書く実験レポート。"
+usage = "format_1.tex と format_2.tex に本文を書く。"
+roots = ["format.tex"]
+rules = []
+extends = "jikken2@1"
+
+[engine]
+programs = ["platex", "uplatex"]
+driver = "dvipdfmx"
+max_runs = 4
+
+[requires]
+packages = ["graphicx"]
+programs = []

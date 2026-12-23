@@ -1,0 +1,26 @@
+created = 1798000000
+method = "manual"
+sources = ["2nen-jikken.zip"]
+unreadable = []
+
+[original]
+"ceexp_style.sty" = "679e8ea242b4c4a7b1b34ac67f05cf4b9c9712d61857a2fee8b211cdd2d0d1e3"
+"exp_1.tex" = "4a482cd117eeae193541c1010df85bdca70aa649c817ba7b68d22517591c2272"
+"exp_2.tex" = "fee178327be85e55a12517416dcc25f4a9c7d21c48d1539e2c55d18de53d91a5"
+"figure/labview.png" = "a69136e881f249423374a13673aa94f29ebda4ed271348ed253c47d40e3c0711"
+"figure/グラフいい例.PNG" = "ba1db08f048bf784916f9925a72eee4acb79c2216c2f564b801b8eed52b5cf60"
+"figure/グラフよくない例.PNG" = "1f1945a4ecfe55dca312f4afe8b59ecbc684d8f51ff70b9e9f5c8036fb280e84"
+"format_all.tex" = "2454ccbdea81b02463bd45891764d5373f87a9da057167f51dc2b820d5e23004"
+latexmkrc = "fd392826382ed5d2aa64a6169f0342b3385d852a9c53c86c820b066b37abc3bb"
+
+[approval]
+time = 1798041402
+digest = "7c5ade480b689e78afa668fe0bcef5cbc731c0878c1613aa500581f6a92639d6"
+
+[[history]]
+time = 1798000000
+what = "作成"
+
+[[history]]
+time = 1798041402
+what = "承認"

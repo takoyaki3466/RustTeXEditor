@@ -1,0 +1,52 @@
+[[rule]]
+id = "reference-fref"
+description = "図を参照する"
+action = "reference"
+command = "fref"
+apply = "preview_required"
+basis = "confirmed"
+status = "verified"
+source = "exp3report.sty"
+
+[[rule]]
+id = "reference-tref"
+description = "表を参照する"
+action = "reference"
+command = "tref"
+apply = "preview_required"
+basis = "confirmed"
+status = "verified"
+source = "exp3report.sty"
+
+[[rule]]
+id = "reference-eref"
+description = "式を参照する"
+action = "reference"
+command = "eref"
+apply = "preview_required"
+basis = "confirmed"
+status = "verified"
+source = "exp3report.sty"
+
+[[rule]]
+id = "code"
+description = "コードは listings で載せる"
+action = "code"
+backends = ["listings"]
+external = true
+page_break = true
+apply = "preview_required"
+basis = "confirmed"
+status = "verified"
+source = "report.tex の例"
+
+[[rule]]
+id = "url"
+description = "URL は \\url で書く"
+action = "url"
+command = "url"
+package = "url"
+apply = "preview_required"
+basis = "inferred"
+status = "verified"
+source = "原本に指定がないため、標準の方法を使う"

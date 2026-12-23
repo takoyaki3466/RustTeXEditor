@@ -100,7 +100,9 @@ pub fn survey(text: &str, index: &Index, syntax: &Syntax, range: Range<usize>) -
     let mut result = Survey::default();
     let body = index.body(text.len());
     let mut excluded: Vec<Span> = index.math.iter().map(|math| math.span.clone()).collect();
-    excluded.extend(index.environments.iter().filter(|e| is_code(&e.name)).map(|e| e.span.clone()));
+    // 文献の一覧は、本文とは別の書き方の決まりに従う。
+    let apart = |name: &str| is_code(name) || name == "thebibliography";
+    excluded.extend(index.environments.iter().filter(|e| apart(&e.name)).map(|e| e.span.clone()));
     excluded.extend(index.environments.iter().flat_map(|environment| {
         let name = environment.span.start..environment.body.start;
         [name, environment.body.end..environment.span.end]

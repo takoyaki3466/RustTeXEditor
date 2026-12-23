@@ -446,7 +446,6 @@ fn can_test(action: &Action) -> bool {
             | Action::CaptionPosition { .. }
             | Action::RequireReference { .. }
             | Action::Punctuation { .. }
-            | Action::ProtectRegion { .. }
     )
 }
 

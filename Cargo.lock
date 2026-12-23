@@ -4511,6 +4511,7 @@ name = "te-core"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "flate2",
  "serde",
  "sha2 0.10.9",
  "similar",

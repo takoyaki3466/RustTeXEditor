@@ -1,0 +1,30 @@
+[[rule]]
+id = "place-near"
+description = "近くに置く"
+action = "place_float"
+method = "near"
+option = "htbp"
+basis = "confirmed"
+status = "verified"
+source = "LaTeX の標準"
+
+[[rule]]
+id = "place-barrier"
+description = "後の節へ流さない"
+action = "place_float"
+method = "barrier"
+package = "placeins"
+basis = "confirmed"
+status = "verified"
+source = "placeins の説明書"
+
+[[rule]]
+id = "place-fixed"
+description = "この位置に固定する"
+action = "place_float"
+method = "fixed"
+option = "H"
+package = "float"
+basis = "confirmed"
+status = "verified"
+source = "float の説明書"

@@ -1,0 +1,18 @@
+schema = 1
+id = "jikken2-underline"
+name = "2年実験（下線）"
+version = "1"
+description = "見出しに下線を付ける実験レポート。"
+usage = "節の番号を実験に合わせて書き換えてから、本文を書く。"
+roots = ["format10.tex"]
+rules = []
+extends = "jikken2@1"
+
+[engine]
+programs = ["platex", "uplatex"]
+driver = "dvipdfmx"
+max_runs = 4
+
+[requires]
+packages = ["graphicx"]
+programs = []

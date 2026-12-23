@@ -1,13 +1,20 @@
 //! 画面を持たない処理。解析・編集・テンプレート・コンパイルを、画面から切り離して持つ。
 
+pub mod code;
 pub mod diagnostics;
 pub mod document;
 pub mod encoding;
 pub mod engine;
+pub mod figure;
+pub mod fixes;
 pub mod index;
 pub mod lexer;
+pub mod outline;
 pub mod project;
 pub mod punctuation;
 pub mod rules;
+pub mod synctex;
+pub mod table;
 pub mod template;
 pub mod texlog;
+pub mod url;

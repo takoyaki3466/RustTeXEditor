@@ -1,0 +1,34 @@
+[[rule]]
+id = "fixed-margins"
+description = "余白の設定は変えない"
+action = "protect_region"
+from = "以下は変更しないこと"
+to = "%%%%%%%%%%%%%%%%%%%%%%%%%%%%"
+apply = "preview_required"
+basis = "confirmed"
+status = "verified"
+required = true
+source = "format10.tex 3行目"
+
+[[rule]]
+id = "code"
+description = "コードは listings で載せる"
+action = "code"
+backends = ["listings"]
+external = true
+page_break = true
+apply = "preview_required"
+basis = "inferred"
+status = "verified"
+source = "原本にコードの載せ方の指定がないため、標準の方法を使う"
+
+[[rule]]
+id = "url"
+description = "URL は \\url で書く"
+action = "url"
+command = "url"
+package = "url"
+apply = "preview_required"
+basis = "inferred"
+status = "verified"
+source = "原本に指定がないため、標準の方法を使う"

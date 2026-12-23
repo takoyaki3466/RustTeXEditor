@@ -1,0 +1,10 @@
+[[rule]]
+id = "punctuation"
+description = "句読点は「，．」にそろえる"
+action = "punctuation"
+style = "comma"
+apply = "preview_required"
+basis = "inferred"
+status = "verified"
+source = "原本の文例がすべて「，．」で書かれている"
+tests = ["comma-ok", "comma-mixed", "comma-convert"]

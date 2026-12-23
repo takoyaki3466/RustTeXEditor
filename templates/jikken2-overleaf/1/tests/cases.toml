@@ -1,0 +1,41 @@
+[[case]]
+id = "comma-ok"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,xelatex,ja=standard]{bxjsreport}
+\begin{document}
+目的を書く．まず，次に．
+\end{document}
+'''
+expect = []
+
+[[case]]
+id = "comma-mixed"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,xelatex,ja=standard]{bxjsreport}
+\begin{document}
+目的を書く。
+\end{document}
+'''
+expect = ["punctuation"]
+
+[[case]]
+id = "comma-convert"
+kind = "convert"
+to = "comma"
+source = '''目的、結果。\verb|、| $a、b$ % 、。
+'''
+result = '''目的，結果．\verb|、| $a、b$ % 、。
+'''
+
+[[case]]
+id = "reference-known"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,xelatex,ja=standard]{bxjsreport}
+\begin{document}
+\fref{a}\begin{figure}\label{a}\end{figure}
+\end{document}
+'''
+expect = []

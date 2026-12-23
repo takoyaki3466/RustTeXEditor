@@ -1,0 +1,120 @@
+[[case]]
+id = "depth-ok"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\subsubsection{a}
+\end{document}
+'''
+expect = []
+
+[[case]]
+id = "depth-bad"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\paragraph{a}
+\end{document}
+'''
+expect = ["heading-depth"]
+
+[[case]]
+id = "punctuation-ok"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+目的、結果。
+\end{document}
+'''
+expect = []
+
+[[case]]
+id = "punctuation-mixed"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+目的、結果．
+\end{document}
+'''
+expect = ["punctuation"]
+
+[[case]]
+id = "figure-ok"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\fref{f}\begin{figure}\includegraphics{a}\caption{x}\label{f}\end{figure}
+\end{document}
+'''
+expect = []
+
+[[case]]
+id = "figure-bad"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\fref{f}\begin{figure}\caption{x}\label{f}\includegraphics{a}\end{figure}
+\end{document}
+'''
+expect = ["caption-figure"]
+
+[[case]]
+id = "table-ok"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\tref{t}\begin{table}\caption{x}\label{t}\begin{tabular}{l}a\end{tabular}\end{table}
+\end{document}
+'''
+expect = []
+
+[[case]]
+id = "table-bad"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\tref{t}\begin{table}\begin{tabular}{l}a\end{tabular}\caption{x}\label{t}\end{table}
+\end{document}
+'''
+expect = ["caption-table"]
+
+[[case]]
+id = "reference-bad"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\begin{figure}\includegraphics{a}\caption{x}\label{f}\end{figure}
+\end{document}
+'''
+expect = ["require-reference"]
+
+[[case]]
+id = "frame-ok"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\lstinputlisting[frame=single]{a.py}
+\end{document}
+'''
+expect = []
+
+[[case]]
+id = "frame-bad"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\lstinputlisting{a.py}
+\end{document}
+'''
+expect = ["code-frame"]

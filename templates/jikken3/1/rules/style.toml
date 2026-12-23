@@ -1,0 +1,70 @@
+[[rule]]
+id = "heading-depth"
+description = "見出しは三階層まで"
+action = "heading_depth"
+level = 4
+apply = "preview_required"
+basis = "confirmed"
+status = "verified"
+required = true
+source = "執筆要領 4ページ"
+tests = ["depth-ok", "depth-bad"]
+
+[[rule]]
+id = "punctuation"
+description = "句読点は「。、」か「．，」のどちらかにそろえる"
+action = "punctuation"
+apply = "preview_required"
+basis = "confirmed"
+status = "verified"
+required = true
+source = "執筆要領 5ページ a)"
+tests = ["punctuation-ok", "punctuation-mixed"]
+
+[[rule]]
+id = "caption-figure"
+description = "図の題は図の下に置く"
+action = "caption_position"
+target = "figure"
+position = "below"
+apply = "preview_required"
+basis = "confirmed"
+status = "verified"
+required = true
+source = "執筆要領 5ページ d)"
+tests = ["figure-ok", "figure-bad"]
+
+[[rule]]
+id = "caption-table"
+description = "表の題は表の上に置く"
+action = "caption_position"
+target = "table"
+position = "above"
+apply = "preview_required"
+basis = "confirmed"
+status = "verified"
+required = true
+source = "執筆要領 5ページ d)"
+tests = ["table-ok", "table-bad"]
+
+[[rule]]
+id = "require-reference"
+description = "すべての図と表を本文で参照する"
+action = "require_reference"
+targets = ["figure", "table"]
+apply = "suggest_only"
+basis = "confirmed"
+status = "verified"
+required = true
+source = "執筆要領 5ページ e)"
+tests = ["figure-ok", "reference-bad"]
+
+[[rule]]
+id = "code-frame"
+description = "コードなど、字が主体の図は枠で囲む"
+action = "code_frame"
+apply = "suggest_only"
+basis = "confirmed"
+status = "verified"
+source = "執筆要領 5ページ h)"
+tests = ["frame-bad", "frame-ok"]

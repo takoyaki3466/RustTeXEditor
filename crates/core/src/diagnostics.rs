@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::index::{Environment, Index, Problem, Span, is_code, is_tabular};
-use crate::project::{AssetKind, Project, RelationKind};
+use crate::project::{AssetKind, Project, RelationKind, is_style};
 use crate::rules::{Action, Facts, Position, Profile, Rule, Severity};
 use crate::texlog::{Message, Topic};
 
@@ -35,7 +35,7 @@ pub struct Diagnostic {
 /// 文書のようす。規則の条件に使う。
 pub fn facts(project: &Project, engine: Option<&str>) -> Facts {
     let mut facts = Facts { engine: engine.map(str::to_owned), ..Facts::default() };
-    for path in project.reachable() {
+    for path in project.reachable().into_iter().chain(project.styles()) {
         let (Some(index), Some(document)) = (project.index(&path), project.document(&path)) else {
             continue;
         };
@@ -100,7 +100,7 @@ pub fn check(project: &Project, profile: &Profile, facts: &Facts) -> Vec<Diagnos
     let mut paths = project.reachable();
     let rooted = !paths.is_empty();
     if !rooted {
-        paths = project.files.keys().cloned().collect();
+        paths = project.files.keys().filter(|path| !is_style(path)).cloned().collect();
     }
     for path in &paths {
         syntax(&mut check, path);
@@ -241,7 +241,7 @@ fn unused(check: &mut Check<'_>, paths: &[String]) {
             .project
             .files
             .iter()
-            .filter(|(path, _)| !paths.contains(path))
+            .filter(|(path, _)| !paths.contains(path) && !is_style(path))
             .filter(|(path, _)| check.project.index(path).is_some_and(|i| i.class.is_none()))
             .map(|(path, _)| format!("「{path}」は読み込まれていません")),
     );
@@ -317,9 +317,91 @@ fn template(check: &mut Check<'_>, paths: &[String], profile: &Profile, facts: &
                     check.rule(rule, Some(place), message);
                 });
             }
+            Action::CodeFrame => {
+                if !frames_by_default(project) {
+                    for (path, span) in codes(project, paths, |text| !text.contains("frame=")) {
+                        check
+                            .rule(
+                                rule,
+                                Some((path, span)),
+                                "コードが枠で囲まれていない可能性があります",
+                            )
+                            .certain = false;
+                    }
+                }
+            }
+            Action::Code { page_break, .. } if !page_break => {
+                for (path, span) in codes(project, paths, |_| true) {
+                    let Some(document) = project.document(path) else { continue };
+                    let lines = document.line_of(span.end) - document.line_of(span.start);
+                    if lines > PAGE_LINES {
+                        check
+                            .rule(
+                                rule,
+                                Some((path, span)),
+                                "コードがページをまたぐ可能性があります",
+                            )
+                            .certain = false;
+                    }
+                }
+            }
             _ => {}
         }
     }
+}
+
+/// 1ページに収まる、コードの行数の目安。
+const PAGE_LINES: usize = 45;
+
+/// 枠を付ける設定が、文書かスタイルファイルにある。
+fn frames_by_default(project: &Project) -> bool {
+    project.files.keys().any(|path| {
+        let (Some(index), Some(document)) = (project.index(path), project.document(path)) else {
+            return false;
+        };
+        index
+            .settings
+            .iter()
+            .filter(|call| matches!(call.name.as_str(), "lstset" | "setminted"))
+            .any(|call| {
+                let text = &document.text()[call.span.clone()];
+                text.contains("frame=") && !text.contains("frame=none")
+            })
+    })
+}
+
+/// コードの掲載のうち、オプションが `test` に合うもの。囲む環境の中のものは除く。
+fn codes<'a>(
+    project: &Project,
+    paths: &'a [String],
+    test: impl Fn(&str) -> bool,
+) -> Vec<(&'a str, Span)> {
+    let mut found = Vec::new();
+    for path in paths {
+        let (Some(index), Some(document)) = (project.index(path), project.document(path)) else {
+            continue;
+        };
+        let environments = index
+            .environments
+            .iter()
+            .filter(|e| is_code(&e.name))
+            .map(|e| (e.span.clone(), e.parent, e.arguments.iter().find(|a| a.optional)));
+        let calls = index
+            .inputs
+            .iter()
+            .filter(|call| matches!(call.name.as_str(), "lstinputlisting" | "inputminted"))
+            .map(|call| (call.span.clone(), call.environment, call.optional()));
+        for (span, parent, option) in environments.chain(calls) {
+            let framed = index.ancestor(parent, |name| {
+                matches!(name, "framed" | "mdframed" | "tcolorbox" | "screen" | "itembox")
+            });
+            let option = option.map_or("", |option| &document.text()[option.span.clone()]);
+            if framed.is_none() && test(option) {
+                found.push((path.as_str(), span));
+            }
+        }
+    }
+    found
 }
 
 /// ラベルが付いているもの。

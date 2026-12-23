@@ -1,0 +1,17 @@
+schema = 1
+id = "jikken2-overleaf"
+name = "2年実験（Overleaf）"
+version = "1"
+description = "bxjsreport で書く実験レポート。コードの色分けに minted を使う。"
+usage = "exp_1.tex と exp_2.tex に本文を書く。節の番号は format_all.tex で書き換える。"
+roots = ["format_all.tex"]
+rules = ["rules/structure.toml", "rules/style.toml", "rules/float.toml"]
+
+[engine]
+programs = ["xelatex"]
+shell_escape = "minted がコードの色分けに外部プログラムを使います"
+max_runs = 4
+
+[requires]
+packages = ["minted", "subcaption", "lscape", "bxjscls"]
+programs = ["latexminted"]

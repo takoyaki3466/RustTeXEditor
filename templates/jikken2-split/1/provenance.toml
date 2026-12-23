@@ -1,0 +1,21 @@
+created = 1798000000
+method = "manual"
+sources = ["2nen-jikken.zip"]
+unreadable = []
+
+[original]
+"format.tex" = "d74505f90651969ff7b917674d3bd8ee28f1d1804243349ff570a972ee30616c"
+"format_1.tex" = "996069859b808176c1d5b4ebcf42f625401cb5d9bfbef1f2f54fc59beb3814fc"
+"format_2.tex" = "0d0968e665fe24daf4a838b0984b3d76c49a896fc05fb477f706873fb67ca822"
+
+[approval]
+time = 1798041376
+digest = "9c7c1aaf8431c750248bc04730c533ef3ae932453708905d665564345d50b2f0"
+
+[[history]]
+time = 1798000000
+what = "作成"
+
+[[history]]
+time = 1798041376
+what = "承認"

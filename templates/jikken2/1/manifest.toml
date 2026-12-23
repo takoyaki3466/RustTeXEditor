@@ -1,0 +1,17 @@
+schema = 1
+id = "jikken2"
+name = "2年実験"
+version = "1"
+description = "jarticle で書く実験レポート。1つのファイルに2つのレポートを書く。"
+usage = "節の番号を実験に合わせて書き換えてから、本文を書く。"
+roots = ["format10.tex"]
+rules = ["rules/structure.toml", "rules/style.toml", "rules/float.toml"]
+
+[engine]
+programs = ["platex", "uplatex"]
+driver = "dvipdfmx"
+max_runs = 4
+
+[requires]
+packages = ["graphicx"]
+programs = []

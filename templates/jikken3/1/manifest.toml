@@ -1,0 +1,16 @@
+schema = 1
+id = "jikken3"
+name = "実験III"
+version = "1"
+description = "bxjsarticle と exp3report.sty で書く実験レポート。"
+usage = "report.tex に本文を書く。"
+roots = ["main.tex"]
+rules = ["rules/structure.toml", "rules/style.toml", "rules/float.toml"]
+
+[engine]
+programs = ["lualatex"]
+max_runs = 4
+
+[requires]
+packages = ["bxjscls", "booktabs", "enumitem", "listings"]
+programs = []
