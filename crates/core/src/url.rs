@@ -78,17 +78,7 @@ fn in_href(url: &str) -> String {
     url.replace('%', "\\%").replace('#', "\\#").replace('&', "\\&")
 }
 
-/// 参考文献に加えるときの書き込み先。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub key: String,
-    /// わからないものは空のまま。推測で埋めない。
-    pub title: String,
-    pub author: String,
-    pub visited: String,
-}
-
-/// 挿入する文字。`Reference` は [`reference`] を使う。
+/// 挿入する文字。`Reference` は、文献の一覧に加える。
 pub fn text_for(mode: Mode, url: &str, label: &str, command: &str) -> String {
     match mode {
         Mode::Show | Mode::Reference => format!("\\{command}{{{url}}}"),
@@ -98,52 +88,6 @@ pub fn text_for(mode: Mode, url: &str, label: &str, command: &str) -> String {
         }
         Mode::Plain => escape(url),
     }
-}
-
-/// 参考文献の一覧の終わりに加え、カーソルの位置に `\cite` を入れる。
-pub fn reference(
-    text: &str,
-    index: &Index,
-    newline: &str,
-    url: &str,
-    entry: &Entry,
-    command: &str,
-) -> Result<Edit, &'static str> {
-    let list = index
-        .environments
-        .iter()
-        .find(|environment| environment.name == "thebibliography")
-        .ok_or("参考文献の一覧（thebibliography）がありません")?;
-    if index.bib_items.iter().any(|item| item.name == entry.key) {
-        return Err("同じ名前の文献があります");
-    }
-    if entry.key.is_empty() || entry.key.contains([',', '{', '}', '%', '#', '\\', ' ']) {
-        return Err("文献の名前に使えない文字があります");
-    }
-    // 空欄は、空欄とわかる形で残す。
-    let or = |value: &str, blank: &str| {
-        if value.trim().is_empty() { format!("【{blank}】") } else { value.trim().to_owned() }
-    };
-    let body = &text[list.body.clone()];
-    let end = list.body.start + body.trim_end().len();
-    let indent = index
-        .bib_items
-        .iter()
-        .rfind(|item| list.body.contains(&item.span.start))
-        .map(|item| {
-            let line = text[..item.span.start].rfind('\n').map_or(0, |at| at + 1);
-            let lead = &text[line..item.span.start];
-            if lead.trim().is_empty() { lead.to_owned() } else { "  ".to_owned() }
-        })
-        .unwrap_or_else(|| "  ".to_owned());
-    let line = format!(
-        "{newline}{indent}\\bibitem{{{}}} {}，「{}」，\\{command}{{{url}}}（閲覧日：{}）．",
-        entry.key,
-        or(&entry.author, "組織名"),
-        or(&entry.title, "ページ名"),
-        or(&entry.visited, "年月日"),
-    );
-    Ok(Edit::insert(end, line))
 }
 
 /// 必要なパッケージがなければ、読み込みを足す編集。
@@ -210,23 +154,6 @@ mod tests {
         let inserted = index(&text_for(Mode::Show, url, "", "url"));
         assert_eq!(inserted.urls.len(), 1);
         assert!(is_inside(&inserted, 10));
-    }
-
-    #[test]
-    fn unknown_facts_stay_blank() {
-        let text = "\\begin{thebibliography}{9}\n  \\bibitem{a} x\n\\end{thebibliography}\n";
-        let entry = Entry {
-            key: "web1".into(),
-            title: String::new(),
-            author: "組織".into(),
-            visited: String::new(),
-        };
-        let edit = reference(text, &index(text), "\n", "https://a.b", &entry, "url").unwrap();
-        let mut document = Document::from_text(text);
-        document.apply(vec![edit], "x").unwrap();
-        assert!(document.text().contains("\n  \\bibitem{web1} 組織，「【ページ名】」，\\url{https://a.b}（閲覧日：【年月日】）．\n\\end"));
-        let same = Entry { key: "a".into(), ..entry };
-        assert!(reference(text, &index(text), "\n", "https://a.b", &same, "url").is_err());
     }
 
     #[test]

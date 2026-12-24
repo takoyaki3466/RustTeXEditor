@@ -453,7 +453,10 @@ impl Root {
                             .child(div().pt(px(6.)).child(table.fixed_columns.unwrap_or(""))),
                     })
                     .when(align.is_some(), |d| {
-                        d.child(line("配置").child(segments(&theme).children(
+                        d.child(line("配置").child(segments(
+                            "aligns",
+                            &theme,
+                            aligns.iter().position(|(kind, _)| align == Some(*kind)),
                             aligns.into_iter().enumerate().map(|(at, (kind, name))| {
                                 segment(("align", at), name, align == Some(kind), &theme).on_click(
                                     Self::act(popup, cx, move |this, window, cx| {

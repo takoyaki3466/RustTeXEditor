@@ -1,10 +1,13 @@
 //! PDF の上に縦に積むポップアップ。編集、問題、検索、設定などを、すべて同じ部品で出す。
 
+use std::cell::RefCell;
 use std::ops::Range;
+use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, Context, Div, FocusHandle, Focusable, FontWeight, Pixels, Role, Size, Window,
-    div, point, prelude::*, px,
+    AnimationExt as _, AnyElement, App, Context, Div, FocusHandle, Focusable, FontWeight, Pixels,
+    Role, Size, Window, div, point, prelude::*, px,
 };
 use te_core::diagnostics::Diagnostic;
 
@@ -12,11 +15,26 @@ use super::changes::{Proposal, Source, Stamp};
 use super::form::Form;
 use super::grid::Grid;
 use super::templates::Detail;
+use super::works::Works;
 use super::{BAR, EDGE, HEADER, PAGE, Root, SIDEBAR};
-use crate::widgets::{glyph, icon, link, tip};
+use crate::widgets::{glyph, icon, link, motion, tip};
+
+/// 閉じるときの動きの長さ（ミリ秒）。
+const LEAVE: u64 = 220;
+
+pub(super) type Sizes = Rc<RefCell<Vec<(usize, Size<Pixels>)>>>;
+
+/// 閉じている途中のもの。中身はなく、面だけが残る。
+pub(super) struct Leaving {
+    id: usize,
+    at: usize,
+    size: Size<Pixels>,
+}
 
 const NARROW: f32 = 380.;
 const WIDE: f32 = 760.;
+/// ポップアップの間。
+const GAP: f32 = 10.;
 
 /// ポップアップの中身。
 pub(super) enum Body {
@@ -27,6 +45,8 @@ pub(super) enum Body {
     /// 表の幅を収める直し方。
     Width,
     Search,
+    /// 参考文献の一覧。
+    Works(Works),
     Templates,
     Template(Detail),
     Options,
@@ -63,6 +83,7 @@ impl Body {
             Self::Grid(_) => "grid",
             Self::Width => "width",
             Self::Search => "search",
+            Self::Works(_) => "works",
             Self::Templates => "templates",
             Self::Template(_) => "template",
             Self::Options => "options",
@@ -181,14 +202,30 @@ impl Root {
         });
     }
 
-    fn take(&mut self, id: usize, cx: &App) -> Option<Popup> {
+    fn take(&mut self, id: usize, cx: &mut Context<Self>) -> Option<Popup> {
         let at = self.popups.iter().position(|popup| popup.id == id)?;
         let popup = self.popups.remove(at);
+        self.fade(id, at, cx);
         if self.active == Some(id) {
             self.active = self.popups.first().map(|popup| popup.id);
         }
         self.refocus = Some(self.editor.focus_handle(cx));
         Some(popup)
+    }
+
+    /// 閉じた跡を縮めながら消し、下のものを滑らかに詰める。
+    fn fade(&mut self, id: usize, at: usize, cx: &mut Context<Self>) {
+        let size = self.sizes.borrow().iter().find(|(known, _)| *known == id).map(|found| found.1);
+        let Some(size) = size.filter(|_| !cx.reduce_motion()) else { return };
+        self.leaving.push(Leaving { id, at, size });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(LEAVE)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.leaving.retain(|leaving| leaving.id != id);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 用の済んだものを片付ける。
@@ -427,6 +464,7 @@ impl Root {
             Body::Grid(_) => "表を編集".into(),
             Body::Width => "表の幅を収める".into(),
             Body::Search => "検索".into(),
+            Body::Works(_) => "文献".into(),
             Body::Templates => "テンプレート".into(),
             Body::Template(detail) => detail.name().to_owned(),
             Body::Options => "設定".into(),
@@ -441,15 +479,40 @@ impl Root {
         room: Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if self.popups.is_empty() {
+        if self.popups.is_empty() && self.leaving.is_empty() {
             return None;
         }
         let left = EDGE * 4. + SIDEBAR + BAR;
         let limit = (room.width.as_f32() - left).max(300.);
-        let popups: Vec<_> =
+        let mut ids: Vec<usize> = self.popups.iter().map(|popup| popup.id).collect();
+        let mut popups: Vec<_> =
             self.popups.iter().map(|popup| self.render_popup(popup, limit, cx)).collect();
+        for leaving in &self.leaving {
+            // 戻したものは、もう消さない。
+            if ids.contains(&leaving.id) {
+                continue;
+            }
+            let (at, size, card) = (leaving.at.min(popups.len()), leaving.size, self.theme.card);
+            let ghost = div()
+                .flex_none()
+                .w(size.width)
+                .rounded(px(14.))
+                .bg(card)
+                .shadow_lg()
+                .with_animation(("leave", leaving.id), motion::ease(LEAVE), move |d, part| {
+                    let left = 1. - part;
+                    d.h(size.height * left).mb(px(-GAP * part)).opacity(left * left)
+                });
+            ids.insert(at, leaving.id);
+            popups.insert(at, ghost.into_any_element());
+        }
+        let sizes = self.sizes.clone();
         Some(
             div()
+                .on_children_prepainted(move |all, _, _| {
+                    *sizes.borrow_mut() =
+                        ids.iter().copied().zip(all.iter().map(|bounds| bounds.size)).collect();
+                })
                 .id("popups")
                 .absolute()
                 .right_0()
@@ -465,7 +528,7 @@ impl Root {
                 .flex()
                 .flex_col()
                 .items_end()
-                .gap(px(10.))
+                .gap(px(GAP))
                 .children(popups)
                 .into_any_element(),
         )
@@ -557,7 +620,18 @@ impl Root {
             .flex_col()
             .gap(px(8.))
             .child(head)
-            .when(!popup.folded, |d| d.child(self.render_body(popup, cx)))
+            .when(!popup.folded, |d| {
+                // 差分と中身を切り替えたときも、ふわりと入れ替える。
+                let shown = usize::from(popup.proposal.is_some());
+                d.child(self.render_body(popup, cx).with_animation(
+                    ("body", shown),
+                    motion::ease(260),
+                    |d, part| d.opacity(part),
+                ))
+            })
+            .with_animation(("enter", id), motion::ease(320), |d, part| {
+                d.opacity(part).mt(px(-14. * (1. - part)))
+            })
             .into_any_element()
     }
 
@@ -575,6 +649,7 @@ impl Root {
             Body::Grid(grid) => self.render_grid(popup, grid, cx),
             Body::Width => self.render_width(popup, cx),
             Body::Search => self.render_search(popup, cx),
+            Body::Works(works) => self.render_works(popup, works, cx),
             Body::Templates => self.render_templates(popup, cx),
             Body::Template(detail) => self.render_template(popup, detail, cx),
             Body::Options => self.render_options(popup, cx),

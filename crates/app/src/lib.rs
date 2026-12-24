@@ -1,5 +1,6 @@
 //! 画面（GPUI）。`main.rs` と通し確認から使う。
 
+pub mod build;
 pub mod editor;
 pub mod glass;
 pub mod input;

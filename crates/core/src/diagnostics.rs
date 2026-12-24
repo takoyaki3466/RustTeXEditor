@@ -217,7 +217,7 @@ fn files(check: &mut Check<'_>, path: &str) {
 
 fn labels(check: &mut Check<'_>, paths: &[String], complete: bool) {
     let mut known: BTreeMap<String, (String, Span)> = BTreeMap::new();
-    let mut cited: BTreeMap<String, ()> = BTreeMap::new();
+    let mut works: BTreeMap<String, (String, Span)> = BTreeMap::new();
     let mut external = false;
     for path in paths {
         let Some(index) = check.project.index(path) else { continue };
@@ -232,7 +232,22 @@ fn labels(check: &mut Check<'_>, paths: &[String], complete: bool) {
                 known.insert(label.name.clone(), (path.clone(), label.name_span.clone()));
             }
         }
-        cited.extend(index.bib_items.iter().map(|item| (item.name.clone(), ())));
+        for item in &index.bib_items {
+            if let Some((file, span)) = works.get(&item.name) {
+                let line = check.project.document(file).map_or(0, |d| d.line_of(span.start));
+                let message = format!("文献「{}」が2か所にあります", item.name);
+                check
+                    .add(
+                        "bibitem",
+                        Severity::Warning,
+                        Some((path, item.name_span.clone())),
+                        message,
+                    )
+                    .detail = format!("もう1つは {file} の {} 行目", line + 1);
+            } else {
+                works.insert(item.name.clone(), (path.clone(), item.name_span.clone()));
+            }
+        }
         external |= index.inputs.iter().any(|i| i.name.contains("bib"));
         // `lstlisting` の `label=…` は索引に出ない。
         for name in listing_labels(check.project, path, &index) {
@@ -242,8 +257,10 @@ fn labels(check: &mut Check<'_>, paths: &[String], complete: bool) {
     if !complete {
         return;
     }
+    let mut used: Vec<String> = Vec::new();
     for path in paths {
         let Some(index) = check.project.index(path) else { continue };
+        used.extend(index.citations.iter().map(|citation| citation.name.clone()));
         for reference in &index.references {
             if !known.contains_key(&reference.name) {
                 let message = format!("ラベル「{}」がありません", reference.name);
@@ -252,12 +269,19 @@ fn labels(check: &mut Check<'_>, paths: &[String], complete: bool) {
             }
         }
         for citation in &index.citations {
-            if !external && citation.name != "*" && !cited.contains_key(&citation.name) {
+            if !external && citation.name != "*" && !works.contains_key(&citation.name) {
                 let message = format!("文献「{}」がありません", citation.name);
                 let place = (path.as_str(), citation.name_span.clone());
                 check.add("citation", Severity::Warning, Some(place), message);
             }
         }
+    }
+    if used.iter().any(|name| name == "*") {
+        return;
+    }
+    for (name, (path, span)) in works.iter().filter(|(name, _)| !used.contains(name)) {
+        let message = format!("文献「{name}」は引用されていません");
+        check.add("unused-work", Severity::Info, Some((path, span.clone())), message);
     }
 }
 

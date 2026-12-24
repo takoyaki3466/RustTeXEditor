@@ -30,7 +30,13 @@ fn main() {
     recipe.shell_escape = arguments.iter().any(|a| a == "--shell-escape");
     println!("静的な検査");
     show(&diagnostics::check(&project, &Profile::default(), &diagnostics::facts(&project, None)));
-    let job = Job { folder: project.folder.clone(), root, recipe, tools: Toolchain::detect(None) };
+    let job = Job {
+        folder: project.folder.clone(),
+        root,
+        recipe,
+        tools: Toolchain::detect(None),
+        quick: false,
+    };
     let outcome = engine::run(&job, &Arc::default()).expect("動かせない");
     for step in &outcome.steps {
         println!("{} → {:?}", step.program, step.code);

@@ -492,7 +492,13 @@ fn trial(
     let project = Project::open(&root).map_err(|error| error.to_string())?;
     let recipe = package.recipe(None).ok_or("使う TeX がわかりません")?;
     let root = project.root().ok_or("最初に読むファイルがわかりません")?.to_owned();
-    let job = Job { folder: project.folder.clone(), root, recipe, tools: Toolchain::detect(tex) };
+    let job = Job {
+        folder: project.folder.clone(),
+        root,
+        recipe,
+        tools: Toolchain::detect(tex),
+        quick: false,
+    };
     let outcome = engine::run(&job, &Arc::default()).map_err(|error| error.to_string())?;
     if outcome.success() {
         return Ok(());

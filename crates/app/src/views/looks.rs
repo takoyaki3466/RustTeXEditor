@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use gpui::{AnyElement, App, Div, ObjectFit, div, prelude::*, px};
+use te_core::bibliography::plain;
 use te_core::code::{self, Style};
 use te_core::figure::{self, Size};
 use te_core::fixes;
@@ -13,6 +14,7 @@ use te_core::table::{self, Align, Look};
 
 use super::form::{Form, LOOKS, Task, lines_of, number};
 use super::popup::Popup;
+use super::works;
 use super::{Root, columns};
 use crate::editor::FONT;
 use crate::widgets::source;
@@ -239,6 +241,28 @@ impl Root {
                 let (file, span) = self.target_of(popup, cx)?;
                 let (document, index) = (project.document(&file)?, project.index(&file)?);
                 self.float_look(form, document.text(), &index, &span, cx)
+            }
+            Task::AddWork | Task::EditWork => {
+                let known = works::listed(model);
+                let (number, text) = if form.task == Task::AddWork {
+                    (known.len(), self.work_text(form, cx))
+                } else {
+                    let target = self.target_of(popup, cx)?;
+                    let same = |work: &works::Work| {
+                        work.place.as_ref().is_some_and(|(file, span)| {
+                            *file == target.0 && span.start == target.1.start
+                        })
+                    };
+                    (known.iter().position(same)?, form.text("body", cx))
+                };
+                let line = div()
+                    .w(px(LINE))
+                    .flex()
+                    .gap(px(6.))
+                    .text_size(px(11.))
+                    .child(div().flex_none().child(format!("[{}]", number + 1)))
+                    .child(div().flex_1().min_w_0().child(source(plain(&text))));
+                Some(paper("", None, false, line))
             }
             _ => None,
         }

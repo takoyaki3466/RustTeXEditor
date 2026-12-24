@@ -223,7 +223,10 @@ impl Editor {
                 this.moved(window, cx);
             }
         });
-        let changes = cx.observe(&model, |_, _, cx| cx.notify());
+        let changes = cx.observe(&model, |this, _, cx| {
+            this.fit(cx);
+            cx.notify();
+        });
         // 窓より先に文書が開いていることがある。
         let start = model.read(cx).cursor;
         Self {
@@ -251,6 +254,14 @@ impl Editor {
     fn document<'a>(&self, cx: &'a App) -> Option<&'a Document> {
         let model = self.model.read(cx);
         model.project.as_ref()?.document(&model.current)
+    }
+
+    /// 取り消しなどで本文が変わったとき、選択範囲を文字の境目に合わせる。
+    fn fit(&mut self, cx: &App) {
+        let Some(document) = self.document(cx) else { return };
+        let text = document.text();
+        let fit = |at: usize| text.floor_char_boundary(at);
+        self.selection = fit(self.selection.start)..fit(self.selection.end);
     }
 
     fn cursor(&self) -> usize {

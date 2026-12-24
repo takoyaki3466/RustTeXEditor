@@ -27,11 +27,10 @@ pub struct Settings {
     pub engine: Option<String>,
     /// `comma`（，．）か `kuten`（、。）
     pub punctuation: Option<String>,
-    /// 外部コマンドの実行を許したテンプレート。
-    pub shell_escape_for: Option<String>,
     pub encodings: BTreeMap<String, String>,
     /// 一覧で自動判定できない見出しのコマンドと階層。
     pub headings: BTreeMap<String, u8>,
+    pub output: crate::output::Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -177,7 +176,7 @@ impl Project {
         self.undecided.clear();
         self.unreadable.clear();
         let mut seen = HashSet::new();
-        for (path, size) in found {
+        for Found { path, size, .. } in found {
             let extension = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
             match extension.as_deref() {
                 Some("tex" | "ltx" | "sty" | "cls") => {
@@ -394,6 +393,13 @@ impl Project {
     }
 
     fn graphics_paths(&self) -> Vec<String> {
+        self.written_graphics_paths()
+            .iter()
+            .filter_map(|folder| join(self.base(), folder))
+            .collect()
+    }
+
+    fn written_graphics_paths(&self) -> Vec<String> {
         let Some(file) = self.root().and_then(|root| self.files.get(root)) else {
             return Vec::new();
         };
@@ -405,9 +411,23 @@ impl Project {
             .filter(|call| call.name == "graphicspath")
             .filter_map(|call| call.required(0))
             .flat_map(|argument| text[argument.span.clone()].split(['{', '}']))
-            .filter(|folder| !folder.trim().is_empty())
-            .filter_map(|folder| join(self.base(), folder.trim()))
+            .map(|folder| folder.trim().to_owned())
+            .filter(|folder| !folder.is_empty())
             .collect()
+    }
+
+    /// 文書のフォルダの外を、`../` で読んでいるか。写しでは読めない。
+    pub fn reads_outside(&self) -> bool {
+        let outside = |name: &str| {
+            let absolute = name.starts_with(['/', '\\']) || name.contains(':');
+            !absolute && join(self.base(), name).is_none()
+        };
+        let read = |path: &String| {
+            let relations = self.relations_of(path);
+            relations.iter().any(|relation| outside(&relation.written))
+        };
+        self.written_graphics_paths().iter().any(|folder| outside(folder))
+            || self.reachable().iter().chain(&self.styles()).any(read)
     }
 
     /// ルート文書から読み込まれる順の `.tex`。
@@ -666,7 +686,15 @@ pub struct HistoryFile {
     pub after: String,
 }
 
-fn walk(root: &Path, folder: &Path, found: &mut Vec<(String, u64)>) -> io::Result<()> {
+/// フォルダの中のファイル。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Found {
+    pub path: String,
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+pub(crate) fn walk(root: &Path, folder: &Path, found: &mut Vec<Found>) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -682,7 +710,9 @@ fn walk(root: &Path, folder: &Path, found: &mut Vec<(String, u64)>) -> io::Resul
                 return Err(io::Error::other("ファイルが多すぎます"));
             }
             if let Ok(path) = entry.path().strip_prefix(root) {
-                found.push((slashes(path), entry.metadata()?.len()));
+                let data = entry.metadata()?;
+                let modified = data.modified().ok();
+                found.push(Found { path: slashes(path), size: data.len(), modified });
             }
         }
     }
@@ -810,6 +840,23 @@ pub(crate) mod tests {
             ("figure/x.png", b"png"),
             ("figure/y.png", b"png"),
         ])
+    }
+
+    #[test]
+    fn notices_files_outside_the_folder() {
+        let outside = |body: &str| {
+            let text =
+                format!("\\documentclass{{article}}\n\\begin{{document}}{body}\\end{{document}}");
+            let folder = Folder::new(&[("sub/main.tex", text.as_bytes()), ("a.png", b"")]);
+            let mut project = Project::open(&folder.0).unwrap();
+            project.settings.root = Some("sub/main.tex".into());
+            project.reads_outside()
+        };
+        assert!(!outside("\\includegraphics{../a.png}\\input{none}"), "フォルダの中");
+        assert!(!outside("\\includegraphics{C:/x/a.png}"), "写しからも同じ所を読む");
+        assert!(outside("\\includegraphics{../../a.png}"));
+        assert!(outside("\\graphicspath{{../../img/}}"));
+        assert!(outside("\\input{../../common}"));
     }
 
     #[test]

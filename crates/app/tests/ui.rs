@@ -220,6 +220,7 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     driver.form(Task::Reference, &[("label", "eq:new")], "09-reference", cx).await;
     driver.accept(cx);
     assert!(driver.text("report.tex", cx).contains("\\ref{eq:new}前処理を"));
+    works(driver, cx).await;
     driver.go("\\section{考察}", cx);
     driver.form(Task::Heading, &[("title", "まとめ")], "10-heading", cx).await;
     driver.accept(cx);
@@ -326,7 +327,7 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
         let (file, line) = driver.model(cx, |model, cx| {
             let place = {
                 let sync = model.built.as_ref().unwrap().sync.as_ref().expect("対応の記録がない");
-                let path = model.project.as_ref().unwrap().folder.join("report.tex");
+                let path = model.built.as_ref().unwrap().folder.join("report.tex");
                 let line = model
                     .project
                     .as_ref()
@@ -482,6 +483,173 @@ async fn popups(driver: &Driver, cx: &mut AsyncApp) {
     });
 }
 
+/// 文献を引用し、足し、名前を変え、消す。最後に元へ戻す。
+async fn works(driver: &Driver, cx: &mut AsyncApp) {
+    let before = driver.text("report.tex", cx);
+    driver.go("前処理を", cx);
+    let open = |cx: &mut AsyncApp| {
+        driver.with(cx, |root, window, cx| root.show_form(Task::Cite, window, cx));
+        assert_eq!(driver.screen(cx), "works");
+    };
+    open(cx);
+    let fields = [("著者名", "山田"), ("書名", "回路の本"), ("発行年", "2020")];
+    driver.form(Task::AddWork, &fields, "10b-work", cx).await;
+    driver.accept(cx);
+    let text = driver.text("report.tex", cx);
+    let added = "  \\bibitem{book1} 山田，『回路の本』，【出版社】，2020．\n";
+    assert_eq!(text.replace(added, ""), before, "ほかの所が変わった");
+    pause(cx, 60).await;
+    driver.with(cx, |root, _, cx| {
+        root.pick_work("book1", cx);
+        root.pick_work("book", cx);
+    });
+    driver.shot("10a-works", cx).await;
+    driver.with(cx, |root, _, cx| root.submit(cx));
+    driver.accept(cx);
+    let text = driver.text("report.tex", cx);
+    assert!(text.contains("\\cite{book1,book}前処理を"), "{text}");
+    open(cx);
+    driver.with(cx, |root, window, cx| {
+        root.edit_work("book", window, cx);
+        root.fill_field("key", "first", window, cx);
+        root.submit(cx);
+        assert_eq!(root.message(), None);
+    });
+    driver.accept(cx);
+    let text = driver.text("report.tex", cx);
+    assert!(text.contains("\\cite{book1,first}") && text.contains("\\bibitem{first} 著者名"));
+    assert!(!text.contains("{book}"), "引用が古い名前のまま：{text}");
+    pause(cx, 60).await;
+    driver.with(cx, |root, window, cx| {
+        root.edit_work("first", window, cx);
+        root.fill_field("delete", "on", window, cx);
+    });
+    driver.shot("10c-delete", cx).await;
+    driver.with(cx, |root, _, cx| root.submit(cx));
+    driver.accept(cx);
+    assert!(!driver.text("report.tex", cx).contains("\\bibitem{first}"));
+    driver.with(cx, |root, _, cx| root.forget(cx));
+    for _ in 0..4 {
+        driver.model(cx, |model, cx| model.undo(false, cx));
+    }
+    assert_eq!(driver.text("report.tex", cx), before);
+    pause(cx, 60).await;
+}
+
+/// 入力に合わせた更新と、出力。
+async fn pdf(driver: &Driver, folder: &Path, part: &str, cx: &mut AsyncApp) {
+    pause(cx, 400).await;
+    let root = folder.join("文書/main.tex");
+    driver.model(cx, |model, cx| model.open(&root, cx));
+    driver.key("escape", cx);
+    driver.build(cx).await;
+    if part == "live" {
+        live(driver, folder, cx).await;
+    } else {
+        export(driver, folder, cx).await;
+    }
+}
+
+/// 保存していない入力が PDF に出て、元のファイルは変わらない。
+async fn live(driver: &Driver, folder: &Path, cx: &mut AsyncApp) {
+    let file = folder.join("文書/report.tex");
+    let disk = std::fs::read(&file).unwrap();
+    let before = driver.text("report.tex", cx);
+    let run = |cx: &mut AsyncApp| {
+        driver.model(cx, |model, _| model.built.as_ref().map_or(0, |built| built.run))
+    };
+    let fresh =
+        |cx: &mut AsyncApp| driver.model(cx, |model, _| !model.is_building() && !model.is_stale());
+    driver.go("画像を分類する", cx);
+    let first = run(cx);
+    driver.key("a", cx);
+    until("入力だけで更新される", 60, cx, |cx| run(cx) > first && fresh(cx)).await;
+    // 入力を続けていても、更新される。
+    let (second, start) = (run(cx), Instant::now());
+    until("入力中に更新される", 60, cx, |cx| {
+        driver.key("a", cx);
+        std::thread::sleep(Duration::from_millis(60));
+        run(cx) > second
+    })
+    .await;
+    println!("入力を続けて {:.1} 秒で更新", start.elapsed().as_secs_f32());
+    // 閉じていない間は組まず、前の PDF を残す。
+    until("続きが組み終わる", 60, cx, |cx| fresh(cx)).await;
+    let typed = driver.text("report.tex", cx);
+    driver.model(cx, |model, cx| {
+        model.edit(te_core::document::Edit::insert(0, "{"), false, cx);
+    });
+    pause(cx, 1500).await;
+    let state = driver.model(cx, |model, _| (model.is_building(), model.pdf_notice()));
+    assert_eq!(state, (false, Some("変更前の PDF です")));
+    driver.shot("19a-unclosed", cx).await;
+    driver.model(cx, |model, cx| {
+        let all = 0..typed.len() + 1;
+        model.edit(te_core::document::Edit::new(all, before.clone()), false, cx);
+    });
+    assert_eq!(std::fs::read(&file).unwrap(), disk, "保存していないのに、元のファイルが変わった");
+
+    // 画像が外で変わったら、入力がなくても組み直す。
+    until("元に戻した本文で組み終わる", 60, cx, |cx| fresh(cx)).await;
+    pause(cx, 2500).await;
+    let third = run(cx);
+    let figures = folder.join("文書/figures");
+    std::fs::copy(figures.join("other.png"), figures.join("sample.png")).unwrap();
+    until("画像の変更で更新される", 60, cx, |cx| run(cx) > third && fresh(cx)).await;
+}
+
+/// 警告、上書き、失敗を通って、選んだ場所に PDF を置く。
+async fn export(driver: &Driver, folder: &Path, cx: &mut AsyncApp) {
+    let target = folder.join("提出");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("報告.pdf"), "利用者のファイル").unwrap();
+    let place = target.clone();
+    let before = driver.text("report.tex", cx);
+    let missing = te_core::document::Edit::insert(0, "\\ref{none}");
+    driver.model(cx, |model, cx| model.edit(missing, false, cx));
+    driver.key("ctrl-shift-e", cx);
+    driver.with(cx, |root, window, cx| {
+        assert!(root.is_exporting());
+        root.change_export(cx, |settings, folder| {
+            *folder = place;
+            settings.open_pdf = false;
+        });
+        root.name_export("a/b", window, cx);
+        root.run_export(cx);
+        assert_eq!(root.export_message(), Some("このファイル名は使えません"));
+        root.name_export("報告.pdf", window, cx);
+    });
+    let count = driver.model(cx, |model, _| model.export_warnings().len());
+    assert_eq!(count, 1, "見つからない参照を出さない");
+    driver.shot("19b-export", cx).await;
+
+    // エラーで組めなければ、何も置かない。
+    let bad = te_core::document::Edit::insert(0, "\\undefinedcommand ");
+    driver.model(cx, |model, cx| model.edit(bad, false, cx));
+    driver.with(cx, |root, _, cx| root.run_export(cx));
+    until("失敗が伝わる", 120, cx, |cx| {
+        driver.with(cx, |root, _, _| root.export_message().is_some())
+    })
+    .await;
+    driver.shot("19c-failed", cx).await;
+    assert_eq!(std::fs::read(target.join("報告.pdf")).unwrap(), "利用者のファイル".as_bytes());
+    driver.model(cx, |model, cx| {
+        let now = model.project.as_ref().unwrap().document("report.tex").unwrap().text().len();
+        model.edit(te_core::document::Edit::new(0..now, before), false, cx);
+    });
+    driver.with(cx, |root, _, cx| root.run_export(cx));
+    until("出力が終わる", 120, cx, |cx| {
+        driver.with(cx, |root, _, _| !root.is_exporting() || root.export_message().is_some())
+    })
+    .await;
+    assert_eq!(driver.with(cx, |root, _, _| root.export_message().map(str::to_owned)), None);
+    let left: Vec<_> = std::fs::read_dir(&target).unwrap().flatten().collect();
+    assert_eq!(left.len(), 1, "途中のファイルが残った");
+    assert!(std::fs::read(target.join("報告.pdf")).unwrap().starts_with(b"%PDF"));
+    assert!(!folder.join("文書/.texeditor/build").exists());
+    driver.shot("19d-exported", cx).await;
+}
+
 /// 長い文書で、1字を入れてから描き終わるまでと、調べ直しの時間を測る（`TE_MEASURE`）。
 async fn measure(driver: &Driver, folder: &Path, cx: &mut AsyncApp) {
     let report = std::fs::read_to_string(fixture().join("report.tex")).unwrap();
@@ -547,7 +715,21 @@ fn copy(from: &Path, to: &Path) {
     }
 }
 
+/// 同時に進められる部分。それぞれ別の窓と、別のフォルダで動く。
+const PARTS: [&str; 3] = ["main", "live", "export"];
+
 fn main() {
+    let part = std::env::var("TE_PART").unwrap_or_default();
+    if part.is_empty() && std::env::var_os("TE_MEASURE").is_none() {
+        let program = std::env::current_exe().unwrap();
+        let running = PARTS.map(|part| {
+            let child = Command::new(&program).env("TE_PART", part).spawn().unwrap();
+            (part, child)
+        });
+        let results = running.map(|(part, mut child)| (part, child.wait().unwrap().success()));
+        assert!(results.iter().all(|(_, good)| *good), "{results:?}");
+        return;
+    }
     let folder = std::env::temp_dir().join(format!("te-ui-{}", std::process::id()));
     copy(&fixture(), &folder.join("文書"));
     copy(&fixture(), &folder.join("配布"));
@@ -586,10 +768,12 @@ fn main() {
             let start = Instant::now();
             if std::env::var_os("TE_MEASURE").is_some() {
                 measure(&driver, &folder, cx).await;
-            } else {
+            } else if part == "main" {
                 scenario(&driver, &folder, tex, cx).await;
+            } else if tex {
+                pdf(&driver, &folder, &part, cx).await;
             }
-            println!("通し確認：成功（{:.1} 秒）", start.elapsed().as_secs_f32());
+            println!("通し確認 {part}：成功（{:.1} 秒）", start.elapsed().as_secs_f32());
             let _ = std::fs::remove_dir_all(&folder);
             std::process::exit(0);
         })

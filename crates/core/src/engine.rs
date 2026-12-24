@@ -166,6 +166,8 @@ pub struct Job {
     pub root: String,
     pub recipe: Recipe,
     pub tools: Toolchain,
+    /// 入力に合わせて組む。優先度を下げ、1回だけ動かす。
+    pub quick: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -184,6 +186,8 @@ pub struct Outcome {
     pub synctex: Option<PathBuf>,
     pub time: Duration,
     pub canceled: bool,
+    /// 参照が変わり、もう一度組めば PDF も変わる。
+    pub unsettled: bool,
 }
 
 impl Outcome {
@@ -287,7 +291,8 @@ pub fn run(job: &Job, cancel: &Arc<AtomicBool>) -> Result<Outcome, RunError> {
 
     let mut state = auxiliary(&build);
     let mut bibliography_done = false;
-    let limit = if recipe.engine == "tectonic" { 1 } else { recipe.max_runs.clamp(1, 8) };
+    let limit =
+        if recipe.engine == "tectonic" || job.quick { 1 } else { recipe.max_runs.clamp(1, 8) };
     let mut good = false;
     for _ in 0..limit {
         let step = runner.run(&recipe.engine, &arguments)?;
@@ -306,13 +311,17 @@ pub fn run(job: &Job, cancel: &Arc<AtomicBool>) -> Result<Outcome, RunError> {
         if let Some(program) = recipe.bibliography.as_deref().filter(|_| !bibliography_done)
             && fs::read(made("aux")).is_ok_and(|aux| contains(&aux, b"\\bibdata"))
             && job.tools.get(program).is_some()
+            && (!job.quick
+                || auxiliary(&build) != state
+                || !is_newer(&made("bbl"), &made("aux"), &root_folder))
         {
             bibliography_done = true;
             outcome.steps.push(runner.run(program, &[format!("{relative}/{stem}")])?);
             again = true;
         }
         let now = auxiliary(&build);
-        if now == state && !again {
+        outcome.unsettled = (now != state || again) && recipe.engine != "tectonic";
+        if !outcome.unsettled {
             break;
         }
         state = now;
@@ -341,11 +350,16 @@ pub fn run(job: &Job, cancel: &Arc<AtomicBool>) -> Result<Outcome, RunError> {
     Ok(outcome)
 }
 
-/// できた PDF をルート文書の隣に置く。
-pub fn publish(job: &Job, pdf: &Path) -> io::Result<PathBuf> {
-    let target = job.folder.join(&job.root).with_extension("pdf");
-    fs::copy(pdf, &target)?;
-    Ok(target)
+/// 文献の一覧が、元の `.bib` より新しいか。
+fn is_newer(list: &Path, aux: &Path, folder: &Path) -> bool {
+    let time = |path: &Path| fs::metadata(path).and_then(|data| data.modified()).ok();
+    let Some(made) = time(list) else { return false };
+    let aux = fs::read(aux).map(|bytes| readable(&bytes)).unwrap_or_default();
+    let names = aux.lines().filter_map(|line| line.strip_prefix("\\bibdata{")?.strip_suffix('}'));
+    names
+        .flat_map(|names| names.split(','))
+        .filter_map(|name| time(&folder.join(name).with_extension("bib")))
+        .all(|written| written <= made)
 }
 
 struct Runner<'a> {
@@ -389,7 +403,9 @@ impl Runner<'_> {
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
+            const BELOW_NORMAL: u32 = 0x4000;
+            let priority = if self.job.quick { BELOW_NORMAL } else { 0 };
+            command.creation_flags(CREATE_NO_WINDOW | priority);
         }
         let mut child = command.spawn()?;
         let readers = [
@@ -514,6 +530,7 @@ mod tests {
             root: "a.tex".into(),
             recipe: recipe.clone(),
             tools: Toolchain::default(),
+            quick: false,
         };
         let cancel = Arc::default();
         assert!(matches!(run(&job(&recipe), &cancel), Err(RunError::NotAllowed(_))));

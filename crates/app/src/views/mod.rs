@@ -1,22 +1,24 @@
 //! 窓の中身。左に構成、中央にソース、右に PDF。
 
 mod changes;
+mod export;
 mod form;
 mod grid;
 mod looks;
 mod options;
 mod popup;
 mod templates;
+mod works;
 
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    MouseButton, MouseDownEvent, Pixels, Point, Role, ScrollHandle, SharedString, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point,
-    prelude::*, px, size,
+    AnimationExt as _, AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable,
+    FontWeight, KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, Role, ScrollHandle,
+    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowOptions, actions, div, point, prelude::*, px, size,
 };
 use te_core::diagnostics::Diagnostic;
 use te_core::rules::Severity;
@@ -35,9 +37,12 @@ use crate::input::{self, TextInput};
 use crate::model::{Event, Model};
 use crate::preview::Preview;
 use crate::theme::{Theme, alpha};
-use crate::widgets::{button, capsule, drawing, glyph, icon, link, tip};
+use crate::widgets::{button, capsule, drawing, glyph, icon, link, motion, source, tip};
 
-actions!(texeditor, [Build, Save, Open, Find, FindInPdf, ZoomIn, ZoomOut, ZoomReset, Cancel]);
+actions!(
+    texeditor,
+    [Build, Save, Open, Find, FindInPdf, ZoomIn, ZoomOut, ZoomReset, Cancel, Export]
+);
 
 const NAME: &str = "RustTexEditor";
 const EDGE: f32 = 12.;
@@ -52,6 +57,7 @@ const PAGE: usize = 30;
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("f5", Build, None),
+        KeyBinding::new("ctrl-shift-e", Export, None),
         KeyBinding::new("ctrl-s", Save, None),
         KeyBinding::new("ctrl-o", Open, None),
         KeyBinding::new("ctrl-f", Find, None),
@@ -125,7 +131,13 @@ pub struct Root {
     closed: Option<Popup>,
     serial: usize,
     column: ScrollHandle,
+    /// 最後に描いたときの、ポップアップの大きさ。
+    sizes: popup::Sizes,
+    /// 閉じている途中のもの。
+    leaving: Vec<popup::Leaving>,
     menu: Option<(Point<Pixels>, Vec<MenuItem>)>,
+    /// 「PDFを出力」の画面。
+    export: Option<export::Dialog>,
     query: Entity<TextInput>,
     kind: usize,
     /// 起動したときに戻す画面。
@@ -177,7 +189,11 @@ impl Root {
             cx.notify();
         });
         let events = cx.subscribe_in(&model, window, |this, model, event, window, cx| {
+            if let Event::Exported(result) = event {
+                this.exported(result, cx);
+            }
             if matches!(event, Event::Opened) {
+                this.export = None;
                 let undecided =
                     model.read(cx).project.as_ref().is_some_and(|p| !p.undecided.is_empty());
                 this.popups.clear();
@@ -229,7 +245,10 @@ impl Root {
             closed: None,
             serial: 0,
             column: ScrollHandle::new(),
+            sizes: Rc::default(),
+            leaving: Vec::new(),
             menu: None,
+            export: None,
             query,
             kind: model_kind,
             view,
@@ -307,7 +326,16 @@ impl Root {
             .child(div().min_w_0().truncate().child(name))
             .child(icon(glyph::DOWN, 10.).text_color(theme.sub))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(cx)));
-        let entries = self.outline(cx);
+        let (entries, current) = self.outline(cx);
+        let ink = theme.ink(0.08);
+        // いまの節の下地。別の節へ移ると、滑って付いてくる。
+        let mark = current.map(|current| {
+            div().absolute().left_0().right_0().h(px(ROW)).rounded(px(10.)).bg(ink).with_spring(
+                "mark",
+                motion::spring(current as f32).with_epsilon(0.002),
+                |d, at| d.top(px(at * (ROW + 2.))),
+            )
+        });
         let list = div()
             .id("outline")
             .flex_1()
@@ -316,7 +344,9 @@ impl Root {
             .overflow_y_scroll()
             .flex()
             .flex_col()
+            .relative()
             .gap(px(2.))
+            .children(mark)
             .children(entries);
         div()
             .absolute()
@@ -385,10 +415,11 @@ impl Root {
     }
 
     /// 見出しの木。読み込む順に、すべてのファイルの見出しを並べる。
-    fn outline(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// いまの節の番号も返す。
+    fn outline(&self, cx: &mut Context<Self>) -> (Vec<AnyElement>, Option<usize>) {
         let theme = self.theme;
         let model = self.model.read(cx);
-        let Some(project) = &model.project else { return Vec::new() };
+        let Some(project) = &model.project else { return (Vec::new(), None) };
         let mut paths = project.reachable();
         if !paths.contains(&model.current) {
             paths = vec![model.current.clone()];
@@ -410,7 +441,7 @@ impl Root {
         let current = entries
             .iter()
             .rposition(|(path, at, ..)| *path == model.current && *at <= model.cursor);
-        entries
+        let entries = entries
             .into_iter()
             .enumerate()
             .map(|(number, (path, at, level, title))| {
@@ -429,7 +460,6 @@ impl Root {
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .when(on, |d| d.bg(theme.ink(0.08)))
                     .when(!on, |d| d.hover(move |style| style.bg(hover)))
                     // 入りきらない見出しだけ、全文を吹き出しに出す。
                     .when(columns(&title) as f32 * 6.8 > SIDEBAR - 48. - indent, |d| {
@@ -442,7 +472,8 @@ impl Root {
                     }))
                     .into_any_element()
             })
-            .collect()
+            .collect();
+        (entries, current)
     }
 
     fn toggle_menu(&mut self, cx: &mut Context<Self>) {
@@ -499,6 +530,7 @@ impl Root {
                 .gap(px(3.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
+                .active(|style| style.opacity(0.6))
                 .child(drawing(picture, 20., theme.text))
                 .child(
                     div()
@@ -547,6 +579,29 @@ impl Root {
             apart: false,
             run: Rc::new(|this, window, cx| this.new_form(Task::Punctuation, window, cx)),
         });
+        self.menu = Some((at, items));
+        cx.notify();
+    }
+
+    /// PDF を右ボタンで押したとき。
+    fn pdf_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let live = self.model.read(cx).settings.live;
+        let items = vec![
+            MenuItem {
+                label: "入力に合わせて更新".into(),
+                checked: live,
+                apart: false,
+                run: Rc::new(move |this, _, cx| {
+                    this.model.update(cx, |model, cx| model.set_live(!live, cx));
+                }),
+            },
+            MenuItem {
+                label: "いま更新".into(),
+                checked: false,
+                apart: false,
+                run: Rc::new(|this, _, cx| this.model.update(cx, |model, cx| model.build(cx))),
+            },
+        ];
         self.menu = Some((at, items));
         cx.notify();
     }
@@ -706,7 +761,10 @@ impl Root {
                                 .flex()
                                 .flex_col()
                                 .children(rows),
-                        ),
+                        )
+                        .with_animation("menu-in", motion::ease(200), move |d, part| {
+                            d.opacity(part).top(top - px(6. * (1. - part)))
+                        }),
                 )
                 .into_any_element(),
         )
@@ -717,7 +775,7 @@ impl Root {
     fn header(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let model = self.model.read(cx);
-        let (building, ready) = (model.is_building(), model.project.is_some());
+        let ready = model.project.is_some();
         let caption = |id: &'static str, glyph, area, hover: gpui::Hsla| {
             div()
                 .id(id)
@@ -735,7 +793,6 @@ impl Root {
                 .child(icon(glyph, 10.))
         };
         let restore = if window.is_maximized() { glyph::RESTORE } else { glyph::MAXIMIZE };
-        let label = if building { "中止" } else { "PDFを作成" };
         div()
             .absolute()
             .top_0()
@@ -751,13 +808,13 @@ impl Root {
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
             .when(ready, |d| {
                 d.child(
-                    button("build", label, !building, &theme)
+                    // 出力の画面を出している間は、そちらのボタンだけを目立たせる。
+                    button("open-export", "PDFを出力", self.export.is_none(), &theme)
                         .h(px(40.))
-                        // 文字が変わっても、幅を変えない。
                         .w(px(112.))
                         .rounded_full()
-                        .tooltip(tip(if building { "作成中" } else { "F5" }, theme))
-                        .on_click(cx.listener(|this, _, _, cx| this.build(cx))),
+                        .tooltip(tip("Ctrl+Shift+E", theme))
+                        .on_click(cx.listener(|this, _, window, cx| this.show_export(window, cx))),
                 )
             })
             .child(
@@ -813,17 +870,6 @@ impl Root {
             }))
     }
 
-    fn build(&mut self, cx: &mut Context<Self>) {
-        self.model.update(cx, |model, cx| {
-            if model.is_building() {
-                model.stop();
-                cx.notify();
-            } else {
-                model.build(cx);
-            }
-        });
-    }
-
     // ---- 中央の下 ----
 
     /// 問題を1つだけ出す。カーソルの行にあればそれ、なければ最も重いもの。
@@ -845,7 +891,7 @@ impl Root {
         if let Some(notice) = &model.notice {
             return Some(
                 shell()
-                    .child(div().flex_1().min_w_0().child(notice.clone()))
+                    .child(div().flex_1().min_w_0().child(source(notice.clone())))
                     .when(model.can_revert, |d| {
                         d.child(link("revert", "変更を取り消す", &theme).on_click(cx.listener(
                             |this, _, _, cx| this.model.update(cx, |model, cx| model.revert(cx)),
@@ -924,7 +970,7 @@ impl Root {
                         .when(problem.line.is_some(), |d| {
                             d.cursor_pointer().hover(|style| style.underline())
                         })
-                        .child(problem.message.clone())
+                        .child(source(problem.message.clone()))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.jump(&target, cx);
                             window.focus(&this.editor.focus_handle(cx), cx);
@@ -985,7 +1031,7 @@ impl Root {
                     .hover(move |style| style.bg(hover))
                     .child(icon(glyph::WARNING, 14.).mt(px(3.)).text_color(color))
                     .child(
-                        div().flex_1().min_w_0().child(problem.message.clone()).when(
+                        div().flex_1().min_w_0().child(source(problem.message.clone())).when(
                             !place.is_empty(),
                             |d| {
                                 d.child(div().text_color(theme.sub).text_size(px(12.)).child(place))
@@ -1023,15 +1069,21 @@ impl Root {
     fn right(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
         let model = self.model.read(cx);
-        if model.built.is_none() {
-            // 紙の置き場所だけを示す。
-            return div().size_full().rounded(px(14.)).bg(theme.ink(0.03)).into_any_element();
-        }
         div()
             .relative()
             .size_full()
-            .child(self.preview.clone())
-            .when(model.is_stale() && !model.is_building(), |d| {
+            .map(|d| match model.built {
+                Some(_) => d.child(self.preview.clone()),
+                // 紙の置き場所だけを示す。
+                None => d.child(div().size_full().rounded(px(14.)).bg(theme.ink(0.03))),
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.pdf_menu(event.position, cx);
+                }),
+            )
+            .when_some(model.pdf_notice(), |d, notice| {
                 d.child(
                     div()
                         .absolute()
@@ -1047,8 +1099,9 @@ impl Root {
                                 .rounded(px(10.))
                                 .bg(theme.card)
                                 .shadow_md()
-                                .child("変更前の PDF です"),
-                        ),
+                                .child(notice),
+                        )
+                        .with_animation(notice, motion::ease(260), |d, part| d.opacity(part)),
                 )
             })
             .into_any_element()
@@ -1125,11 +1178,10 @@ impl Render for Root {
             }))
             .on_action(cx.listener(|this, _: &Save, _, cx| {
                 this.model.update(cx, |model, cx| {
-                    if model.save(cx) && model.settings.build_on_save {
-                        model.build(cx);
-                    }
+                    model.save(cx);
                 });
             }))
+            .on_action(cx.listener(|this, _: &Export, window, cx| this.show_export(window, cx)))
             .on_action(cx.listener(|this, _: &Open, _, cx| this.choose(false, cx)))
             .on_action(cx.listener(|this, _: &Find, window, cx| {
                 if this.model.read(cx).project.is_some() {
@@ -1137,6 +1189,7 @@ impl Render for Root {
                 }
             }))
             .on_action(cx.listener(|this, _: &input::Enter, window, cx| match this.screen() {
+                _ if this.export.is_some() => this.enter_export(cx),
                 "form" => this.submit(cx),
                 "grid" => this.next_cell(1, 0, window, cx),
                 _ => {}
@@ -1160,7 +1213,10 @@ impl Render for Root {
                 this.preview.update(cx, |preview, cx| preview.zoom(None, cx));
             }))
             .on_action(cx.listener(|this, _: &Cancel, _, cx| {
-                if this.menu.take().is_none() {
+                if this.menu.take().is_some() {
+                } else if this.export.is_some() {
+                    this.close_export(cx);
+                } else {
                     this.go_back(cx);
                 }
                 cx.notify();
@@ -1185,6 +1241,7 @@ impl Render for Root {
             .when(ready, |d| d.child(self.insert_bar(cx)))
             .children(self.render_popups(window.viewport_size(), cx))
             .children(self.render_menu(window, cx))
+            .children(self.render_export(cx))
     }
 }
 

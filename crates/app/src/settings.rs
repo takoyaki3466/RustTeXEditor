@@ -1,5 +1,6 @@
 //! 利用者の設定。`%APPDATA%\RustTexEditor\settings.toml` に置く。
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -22,10 +23,10 @@ pub struct Settings {
     pub font_size: f32,
     /// TeX のあるフォルダ。なければ自動で探す。
     pub tex: Option<PathBuf>,
-    /// 保存したら PDF を作る。
-    pub build_on_save: bool,
-    /// 作れなかったときに、前の PDF を残す。
-    pub keep_pdf: bool,
+    /// 入力に合わせて PDF を更新する。
+    pub live: bool,
+    /// 外部プログラムの実行を許した、文書とテンプレートの組。
+    pub programs: BTreeSet<String>,
     /// 入力する句読点を、文書の形に置き換える。
     pub convert_typed: bool,
     pub window: Option<(f32, f32, f32, f32)>,
@@ -51,8 +52,8 @@ impl Default for Settings {
             glass: 30,
             font_size: 14.,
             tex: None,
-            build_on_save: false,
-            keep_pdf: true,
+            live: true,
+            programs: BTreeSet::new(),
             convert_typed: false,
             window: None,
             last: None,

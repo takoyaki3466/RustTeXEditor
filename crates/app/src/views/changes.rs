@@ -8,7 +8,7 @@ use te_core::index::is_tabular;
 use te_core::project::{AssetKind, HistoryEntry};
 use te_core::rules::Severity;
 
-use super::form::Edits;
+use super::form::{Edits, Task};
 use super::popup::{Body, Popup};
 use super::{PAGE, Root};
 use crate::editor::FONT;
@@ -78,6 +78,7 @@ impl Root {
             Source::Body => match &popup.body {
                 Body::Form(form) => (form.title.clone(), self.edits_of(popup, form, cx)?),
                 Body::Grid(grid) => ("表を編集".into(), self.grid_edits(popup, grid, cx)?),
+                Body::Works(works) => ("引用を入れる".into(), self.cite_edits(works, cx)?),
                 _ => return Err("変えるところはありません".into()),
             },
             Source::Fix(label) => {
@@ -229,7 +230,12 @@ impl Root {
         }
         let (edits, title) = (proposal.edits.clone(), proposal.title.clone());
         let (id, kept) = (popup.id, matches!(proposal.source, Source::Restore(_)));
-        let inserts = matches!(&popup.body, Body::Form(form) if form.task.inserts());
+        // 文献は離れた所に加わるので、書いていた場所にとどまる。
+        let inserts = match &popup.body {
+            Body::Form(form) => form.task.inserts() || form.task == Task::AddWork,
+            Body::Works(_) => true,
+            _ => false,
+        };
         if !self.model.update(cx, |model, cx| model.apply_at(edits, &title, inserts, cx)) {
             return;
         }
@@ -549,7 +555,10 @@ impl Root {
             .flex_col()
             .gap(px(8.))
             .child(div().px(px(12.)).flex().child(input_box(&self.query, &theme, cx)))
-            .child(div().px(px(12.)).flex().child(segments(&theme).flex_wrap().children(
+            .child(div().px(px(12.)).flex().child(segments(
+                "kinds",
+                &theme,
+                Some(self.kind),
                 KINDS.into_iter().enumerate().map(|(number, name)| {
                     segment(("kind", number), name, number == self.kind, &theme)
                         .on_click(cx.listener(move |this, _, _, cx| this.set_kind(number, cx)))

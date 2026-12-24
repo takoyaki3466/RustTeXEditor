@@ -43,6 +43,7 @@ impl Root {
             (ThemeMode::Light, "ライト"),
             (ThemeMode::Dark, "ダーク"),
         ];
+        let mode = modes.iter().position(|(mode, _)| *mode == settings.theme);
         let choices = modes.into_iter().enumerate().map(|(number, (mode, name))| {
             segment(("theme", number), name, settings.theme == mode, &theme).on_click(cx.listener(
                 move |this, _, _, cx| {
@@ -50,7 +51,9 @@ impl Root {
                 },
             ))
         });
-        rows.push(self.option("明るさ", segments(&theme).children(choices)).into_any_element());
+        rows.push(
+            self.option("明るさ", segments("theme", &theme, mode, choices)).into_any_element(),
+        );
         let (moving, done) = (cx.entity(), cx.entity());
         rows.push(
             self.option(
@@ -81,21 +84,28 @@ impl Root {
             )
             .into_any_element(),
         );
+        let near = |size: &f32| (settings.font_size - size).abs() < 0.9;
+        let size = [12., 14., 17., 20.].iter().position(near);
         let sizes = [12., 14., 17., 20.].into_iter().zip(["小", "標準", "大", "特大"]).enumerate();
         let sizes = sizes.map(|(number, (size, name))| {
-            segment(("size", number), name, (settings.font_size - size).abs() < 0.9, &theme)
-                .on_click(cx.listener(move |this, _, _, cx| {
+            segment(("size", number), name, near(&size), &theme).on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.model
                         .update(cx, |model, cx| model.change_settings(cx, |s| s.font_size = size));
-                }))
+                },
+            ))
         });
-        rows.push(self.option("ソースの文字", segments(&theme).children(sizes)).into_any_element());
+        rows.push(
+            self.option("ソースの文字", segments("size", &theme, size, sizes)).into_any_element(),
+        );
         type Get = fn(&mut crate::settings::Settings) -> &mut bool;
-        let switches: [(&'static str, Get); 3] = [
-            ("保存したら PDF を作る", |s| &mut s.build_on_save),
-            ("作れなかったとき、前の PDF を残す", |s| &mut s.keep_pdf),
-            ("入力した句読点を、文書の形に直す", |s| &mut s.convert_typed),
-        ];
+        let on = settings.live;
+        let control = switch("live", "入力に合わせて更新", on, &theme).on_click(cx.listener(
+            move |this, _, _, cx| this.model.update(cx, |model, cx| model.set_live(!on, cx)),
+        ));
+        rows.push(self.option("入力に合わせて更新", control).into_any_element());
+        let switches: [(&'static str, Get); 1] =
+            [("入力した句読点を、文書の形に直す", |s| &mut s.convert_typed)];
         for (number, (label, get)) in switches.into_iter().enumerate() {
             let on = *get(&mut settings.clone());
             let control = switch(("option", number), label, on, &theme).on_click(cx.listener(
@@ -152,6 +162,7 @@ impl Root {
             }
             _ => ENGINES.iter().map(|name| (*name).to_owned()).collect(),
         };
+        let chosen = allowed.iter().position(|name| engine.as_ref() == Some(name));
         let choices = allowed.into_iter().enumerate().map(|(number, name)| {
             let on = engine.as_ref() == Some(&name);
             segment(("engine", number), name.clone(), on, &theme).on_click(cx.listener(
@@ -168,18 +179,14 @@ impl Root {
                 .px(px(12.))
                 .py(px(4.))
                 .child("使う TeX")
-                .child(div().pt(px(6.)).flex().child(segments(&theme).children(choices)))
+                .child(div().pt(px(6.)).flex().child(segments("engine", &theme, chosen, choices)))
                 .into_any_element(),
         );
         if model.needs_programs() {
             let on = model.allows_programs();
-            let key = model.permission_key();
             let control = switch("programs", "外部プログラムの実行を許す", on, &theme).on_click(
                 cx.listener(move |this, _, _, cx| {
-                    let next = (!on).then(|| key.clone());
-                    this.model.update(cx, |model, cx| {
-                        model.change_project(cx, |s| s.shell_escape_for = next)
-                    });
+                    this.model.update(cx, |model, cx| model.allow_programs(!on, cx));
                 }),
             );
             rows.push(self.option("外部プログラムの実行を許す", control).into_any_element());

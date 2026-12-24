@@ -5,6 +5,7 @@ use std::ops::{Range, RangeInclusive};
 use std::path::Path;
 
 use gpui::{Context, Div, Entity, PathPromptOptions, Window, div, prelude::*, px};
+use te_core::bibliography::{self, Kind};
 use te_core::code::{self, Language, Look, Style};
 use te_core::document::Edit;
 use te_core::figure::{self, Content, Size};
@@ -14,10 +15,11 @@ use te_core::insert::{self, Shape};
 use te_core::outline::{self, Formula};
 use te_core::project::AssetKind;
 use te_core::rules::{Action, CodeBackend, Placement, Punctuation};
-use te_core::url::{self, Entry, Mode};
+use te_core::url::{self, Mode};
 
 use super::changes::Source;
 use super::popup::{Body, Popup};
+use super::works;
 use super::{PAGE, Root};
 use crate::input::TextInput;
 use crate::widgets::{button, drawing, input_box, link, segment, segments, switch};
@@ -51,10 +53,14 @@ pub enum Task {
     EditHeading,
     EditFloat,
     EditCode,
+    /// 文献の一覧を出す。
+    Cite,
+    AddWork,
+    EditWork,
 }
 
 impl Task {
-    pub(super) const INSERT: [(Self, &'static str, &'static str); 7] = [
+    pub(super) const INSERT: [(Self, &'static str, &'static str); 8] = [
         (Self::Figure, "図", drawing::FIGURE),
         (Self::Table, "表", drawing::TABLE),
         (Self::Formula, "数式", drawing::FORMULA),
@@ -62,6 +68,7 @@ impl Task {
         (Self::Url, "URL", drawing::LINK),
         (Self::Heading, "見出し", drawing::HEADING),
         (Self::Reference, "参照", drawing::REFERENCE),
+        (Self::Cite, "文献", drawing::BOOKS),
     ];
 
     /// カーソルの位置に新しく入れるもの。
@@ -130,6 +137,9 @@ impl Form {
             }
             (Task::Url, "label") => mode == 1,
             (Task::Url, "key" | "title" | "author" | "visited") => mode == 2,
+            (Task::AddWork, key) if key != "mode" && key != "key" => {
+                Kind::ALL[mode.min(3)].0.fields().contains(&key)
+            }
             (Task::Formula, "label") => mode >= 2,
             (Task::Code | Task::EditCode, "look" | "numbers" | "frame" | "size") => {
                 self.choice("style") == 1
@@ -180,6 +190,9 @@ impl Root {
 
     pub(super) fn new_form(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
         self.model.update(cx, |model, _| model.check());
+        if task == Task::Cite {
+            return self.show_works(cx);
+        }
         let model = self.model.read(cx);
         let Some(project) = &model.project else { return };
         let Some(document) = project.document(&model.current) else { return };
@@ -302,7 +315,7 @@ impl Root {
                     });
                 }
                 fields.push(Self::field("label", "見せる文字", "", "", window, cx));
-                fields.push(Self::field("key", "文献の名前", "", "web1", window, cx));
+                fields.push(Self::field("key", "文献の名前", "", "自動", window, cx));
                 fields.push(Self::field("title", "ページ名", "", "", window, cx));
                 fields.push(Self::field("author", "組織名", "", "", window, cx));
                 fields.push(Self::field("visited", "閲覧日", "", "", window, cx));
@@ -429,6 +442,31 @@ impl Root {
                     fields.push(choice("place", "置き方", &place_names, at));
                 }
             }
+            Task::AddWork => {
+                title = "文献を追加".to_owned();
+                fields.push(choice("mode", "種類", &Kind::ALL.map(|(_, name)| name), 0));
+                // どの種類でも、その種類の項目の順に並ぶ。
+                for name in [
+                    "著者名",
+                    "書名",
+                    "論文名",
+                    "雑誌名",
+                    "巻号",
+                    "ページ",
+                    "出版社",
+                    "発行年",
+                    "組織名",
+                    "ページ名",
+                    "URL",
+                    "閲覧日",
+                    "内容",
+                ] {
+                    fields.push(Self::field(name, name, "", "", window, cx));
+                }
+                fields.push(Self::field("key", "文献の名前", "", "自動", window, cx));
+            }
+            // 一覧から開く。
+            Task::Cite | Task::EditWork => return,
             Task::Punctuation => {
                 title = "句読点をそろえる".to_owned();
                 let ruled = model.profile.punctuation(&model.facts).and_then(|(style, _)| style);
@@ -452,6 +490,77 @@ impl Root {
         self.open_popup(Body::Form(form), target.map(|span| (file, span)), cx);
     }
 
+    /// 一覧にある文献を直す。
+    pub(super) fn work_form(
+        &mut self,
+        (file, span): (String, Range<usize>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.model.read(cx).project.as_ref();
+        let found = project.and_then(|project| {
+            let (document, index) = (project.document(&file)?, project.index(&file)?);
+            let items = bibliography::items(document.text(), &index);
+            let item = items.into_iter().find(|item| item.span == span)?;
+            let body = bibliography::one_line(&document.text()[item.body.clone()]);
+            Some((item.key, body))
+        });
+        let Some((key, body)) = found else { return };
+        let body = match body {
+            Ok(body) => body,
+            Err(message) => {
+                return self.model.update(cx, |model, cx| {
+                    model.show(&file, Some(span.start..span.start), cx);
+                    model.say(message, cx);
+                });
+            }
+        };
+        let fields = vec![
+            Self::field("body", "内容", &body, "", window, cx),
+            Self::field("key", "文献の名前", &key, "", window, cx),
+            Field { key: "delete", label: "消す", control: Control::Switch(false) },
+        ];
+        let initial = values(&fields, cx);
+        let (title, task) = ("文献を編集".to_owned(), Task::EditWork);
+        let form = Form { title, task, fields, initial };
+        self.open_popup(Body::Form(form), Some((file, span)), cx);
+    }
+
+    /// いま入っている項目から作る、文献の本文。
+    pub(super) fn work_text(&self, form: &Form, cx: &gpui::App) -> String {
+        let kind = Kind::ALL[form.choice("mode").min(3)].0;
+        let values: Vec<String> = kind.fields().iter().map(|key| form.text(key, cx)).collect();
+        let model = self.model.read(cx);
+        works::style_of(model).compose(kind, &values, &url_command(model).0)
+    }
+
+    /// 文献を一覧に加える編集。書き込んだファイルと、文献の名前も返す。
+    fn add_work(
+        &self,
+        kind: Kind,
+        key: String,
+        body: &str,
+        cx: &gpui::App,
+    ) -> Result<(String, Edit, String), String> {
+        let model = self.model.read(cx);
+        let project = model.project.as_ref().ok_or("文書がありません")?;
+        let known: Vec<String> = works::listed(model).into_iter().map(|work| work.key).collect();
+        let key = if key.is_empty() { bibliography::free_key(kind, &known) } else { key };
+        if known.contains(&key) {
+            return Err("同じ名前の文献があります".into());
+        }
+        let paths = project.reachable();
+        let mut lists = paths
+            .iter()
+            .filter(|path| project.index(path).is_some_and(|index| bibliography::has_list(&index)));
+        let file = lists.next().map(String::as_str).or(project.root());
+        let file = file.ok_or("最初に読むファイルを選んでください")?;
+        let (document, index) =
+            project.document(file).zip(project.index(file)).ok_or("参考文献を読めません")?;
+        let edit = bibliography::add(document, &index, &key, body)?;
+        Ok((file.to_owned(), edit, key))
+    }
+
     /// カーソルを囲む図か表。
     pub(super) fn float_at(&self, index: &Index, at: usize, cx: &gpui::App) -> Option<usize> {
         let model = self.model.read(cx);
@@ -471,8 +580,11 @@ impl Root {
             let control =
                 match &field.control {
                     Control::Text(input) => input_box(input, &theme, cx).into_any_element(),
-                    Control::Choice(options, at) => segments(&theme)
-                        .children(options.iter().enumerate().map(|(choice, name)| {
+                    Control::Choice(options, at) => segments(
+                        ("choices", number),
+                        &theme,
+                        Some(*at),
+                        options.iter().enumerate().map(|(choice, name)| {
                             segment(
                                 ("choice", number * 100 + choice),
                                 name.clone(),
@@ -486,8 +598,9 @@ impl Root {
                                     this.set_field(number, choice, cx);
                                 },
                             ))
-                        }))
-                        .into_any_element(),
+                        }),
+                    )
+                    .into_any_element(),
                     Control::Switch(on) => switch(("switch", number), field.label, *on, &theme)
                         .on_click(Self::act(popup, cx, {
                             let next = usize::from(!on);
@@ -555,6 +668,7 @@ impl Root {
             .gap(px(12.))
             .children(self.form_look(popup, form, cx))
             .child(div().px(px(12.)).flex().flex_col().gap(px(12.)).children(rows))
+            .children(self.citations_of(popup, form, cx))
             .child(self.footer(popup).child(
                 button("confirm", "変更を確認", false, &theme).on_click(Self::act(
                     popup,
@@ -562,6 +676,43 @@ impl Root {
                     |this, _, cx| this.submit(cx),
                 )),
             ))
+    }
+
+    /// 消そうとしている文献を、引用している場所。
+    fn citations_of(&self, popup: &Popup, form: &Form, cx: &mut Context<Self>) -> Option<Div> {
+        if form.task != Task::EditWork || form.choice("delete") == 0 {
+            return None;
+        }
+        let (theme, project) = (self.theme, self.model.read(cx).project.as_ref()?);
+        let (file, span) = self.target_of(popup, cx)?;
+        let items = bibliography::items(project.document(&file)?.text(), &*project.index(&file)?);
+        let key = items.into_iter().find(|item| item.span.start == span.start)?.key;
+        let mut places = Vec::new();
+        for path in project.reachable() {
+            let (document, index) = (project.document(&path)?, project.index(&path)?);
+            let cited = index.citations.iter().filter(|citation| citation.name == key);
+            places.extend(cited.map(|citation| {
+                let at = citation.name_span.start;
+                (path.clone(), document.line_of(at) + 1, at)
+            }));
+        }
+        if places.is_empty() {
+            return None;
+        }
+        let rows = places.into_iter().take(popup.limit).enumerate();
+        let rows: Vec<_> = rows
+            .map(|(number, (path, line, at))| {
+                let label = format!("{path} の {line} 行目");
+                div().child(link(("cited", number), label, &theme).on_click(Self::act(
+                    popup,
+                    cx,
+                    move |this, _, cx| {
+                        this.model.update(cx, |model, cx| model.show(&path, Some(at..at), cx));
+                    },
+                )))
+            })
+            .collect();
+        Some(div().px(px(12.)).child("引用している場所").children(rows))
     }
 
     fn form(&self) -> Option<&Form> {
@@ -912,54 +1063,27 @@ impl Root {
                 }
                 let mode =
                     [Mode::Show, Mode::Link, Mode::Reference, Mode::Plain][form.choice("mode")];
-                let (command, package) = model
-                    .profile
-                    .active(&model.facts)
-                    .find_map(|rule| match &rule.action {
-                        Action::Url { command, package } => {
-                            Some((command.clone(), package.clone()))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(("url".to_owned(), Some("url".to_owned())));
+                let (command, package) = url_command(model);
                 // URL の後ろにあった句読点は、本文として残す。
                 let rest = &written[address.len().min(written.len())..];
                 match mode {
                     Mode::Reference => {
-                        let entry = Entry {
-                            key: form.text("key", cx),
-                            title: form.text("title", cx),
-                            author: form.text("author", cx),
-                            visited: form.text("visited", cx),
-                        };
-                        let list = project.reachable().into_iter().find(|path| {
-                            project.index(path).is_some_and(|index| {
-                                index.environments.iter().any(|e| e.name == "thebibliography")
-                            })
-                        });
-                        let list = list.ok_or("参考文献の一覧（thebibliography）がありません")?;
-                        let (Some(listed), Some(found)) =
-                            (project.document(&list), project.index(&list))
-                        else {
-                            return Err("参考文献を読めません".into());
-                        };
-                        let edit = url::reference(
-                            listed.text(),
-                            &found,
-                            listed.newline(),
-                            address,
-                            &entry,
-                            &command,
-                        )?;
+                        let values = ["author", "title", "", "visited"];
+                        let mut values = values.map(|key| form.text(key, cx));
+                        for value in &values {
+                            outline::check_text(value)?;
+                        }
+                        values[2] = address.to_owned();
+                        let body = works::style_of(model).compose(Kind::Web, &values, &command);
+                        let (list, edit, key) =
+                            self.add_work(Kind::Web, form.text("key", cx), &body, cx)?;
                         if list == file {
                             edits.push(edit);
                         } else {
                             elsewhere.entry(list).or_default().push(edit);
                         }
-                        edits.push(Edit::new(
-                            target.clone(),
-                            format!("\\cite{{{}}}{rest}", entry.key),
-                        ));
+                        let cite = works::cite(model);
+                        edits.push(Edit::new(target.clone(), format!("\\{cite}{{{key}}}{rest}")));
                         packages.extend(package);
                     }
                     _ => {
@@ -973,6 +1097,54 @@ impl Root {
                             _ => {}
                         }
                     }
+                }
+            }
+            Task::Cite => return Err("文献を選んでください".into()),
+            Task::AddWork => {
+                let kind = Kind::ALL[form.choice("mode").min(3)].0;
+                if kind.fields().iter().all(|key| form.text(key, cx).is_empty()) {
+                    return Err("項目を入れてください".into());
+                }
+                for key in kind.fields().iter().filter(|key| **key != "URL") {
+                    outline::check_text(&form.text(key, cx))?;
+                }
+                let address = form.text("URL", cx);
+                if kind == Kind::Web && !address.is_empty() {
+                    url::only_url(&address).ok_or("https:// から始まる URL を入れてください")?;
+                    packages.extend(url_command(model).1);
+                }
+                let body = self.work_text(form, cx);
+                let (list, edit, _) = self.add_work(kind, form.text("key", cx), &body, cx)?;
+                elsewhere.entry(list).or_default().push(edit);
+            }
+            Task::EditWork => {
+                let items = bibliography::items(text, &index);
+                let item = items.iter().find(|item| item.span.start == target.start);
+                let item = item.ok_or("文献がありません")?;
+                if form.choice("delete") == 1 {
+                    edits.push(bibliography::remove(text, item));
+                } else {
+                    let key = form.text("key", cx);
+                    if key != item.key {
+                        bibliography::check_key(&key)?;
+                        if works::listed(model).iter().any(|work| work.key == key) {
+                            return Err("同じ名前の文献があります".into());
+                        }
+                        edits.push(Edit::new(item.key_span.clone(), key.clone()));
+                        for path in project.reachable() {
+                            let Some(index) = project.index(&path) else { continue };
+                            let cited = index.citations.iter().filter(|c| c.name == item.key);
+                            let renamed: Vec<Edit> = cited
+                                .map(|c| Edit::new(c.name_span.clone(), key.clone()))
+                                .collect();
+                            if path == file {
+                                edits.extend(renamed);
+                            } else if !renamed.is_empty() {
+                                elsewhere.entry(path).or_default().extend(renamed);
+                            }
+                        }
+                    }
+                    edits.extend(bibliography::rewrite(text, item, &form.text("body", cx))?);
                 }
             }
             Task::Reference => {
@@ -1180,6 +1352,15 @@ impl Root {
         }
         Ok(())
     }
+}
+
+/// URL を書く命令と、要るパッケージ。
+fn url_command(model: &crate::model::Model) -> (String, Option<String>) {
+    let ruled = model.profile.active(&model.facts).find_map(|rule| match &rule.action {
+        Action::Url { command, package } => Some((command.clone(), package.clone())),
+        _ => None,
+    });
+    ruled.unwrap_or(("url".to_owned(), Some("url".to_owned())))
 }
 
 fn style_fields(fields: &mut Vec<Field>, style: &Style) {

@@ -49,6 +49,7 @@ fn main() {
         root: project.root().unwrap().to_owned(),
         recipe,
         tools: Toolchain::detect(None),
+        quick: false,
     };
     let outcome = engine::run(&job, &Arc::default()).expect("動かせない");
     found.extend(diagnostics::from_log(&project, &texlog::parse(&outcome.log), 1));

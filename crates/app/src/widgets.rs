@@ -3,10 +3,10 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyView, App, Bounds, Context, Div, ElementId, Entity, FontWeight, HitboxBehavior, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, Role,
-    SharedString, Stateful, Styled, StyledText, Toggled, Window, canvas, div, fill, point,
-    prelude::*, px,
+    AnimationExt as _, AnyView, App, Bounds, Context, Div, ElementId, Entity, FontWeight,
+    HitboxBehavior, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Render, Role, SharedString, Stateful, Styled, StyledText, Toggled,
+    Window, canvas, div, fill, point, prelude::*, px,
 };
 
 use crate::glass::surface;
@@ -49,6 +49,34 @@ pub mod drawing {
 
 pub fn drawing(data: &str, size: f32, color: impl Into<gpui::Hsla>) -> gpui::Svg {
     gpui::svg().data(data.as_bytes()).flex_none().size(px(size)).text_color(color.into())
+}
+
+/// 画面の動き。Windows で動きを減らす設定なら、GPUI が最後の形だけを出す。
+pub mod motion {
+    use std::time::Duration;
+
+    use gpui::{Animation, SpringAnimation, SpringConfig, ease_out_quint};
+
+    /// 押したものに付いてくる動き。途中で押し直しても、その場所から続く。
+    pub fn spring(to: f32) -> SpringAnimation<f32> {
+        SpringAnimation::new(SpringConfig::new(520., 40., 1.)).to(to)
+    }
+
+    /// 現れるもの、消えるものの動き。
+    pub fn ease(milliseconds: u64) -> Animation {
+        Animation::new(Duration::from_millis(milliseconds)).with_easing(ease_out_quint())
+    }
+}
+
+fn blend(from: gpui::Rgba, to: gpui::Hsla, part: f32) -> gpui::Rgba {
+    let to = gpui::Rgba::from(to);
+    let mix = |a: f32, b: f32| a + (b - a) * part;
+    gpui::Rgba {
+        r: mix(from.r, to.r),
+        g: mix(from.g, to.g),
+        b: mix(from.b, to.b),
+        a: mix(from.a, to.a),
+    }
 }
 
 struct Tip {
@@ -115,6 +143,7 @@ pub fn button(
         .items_center()
         .justify_center()
         .cursor_pointer()
+        .active(|style| style.opacity(0.75))
         .map(|d| {
             if primary {
                 d.bg(accent)
@@ -180,22 +209,40 @@ pub fn switch(
     on: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let off = alpha(theme.sub, 0.4);
+    let (off, accent) = (alpha(theme.sub, 0.4), theme.accent);
+    let place = if on { 1. } else { 0. };
     div()
         .id(id)
         .role(Role::Switch)
         .aria_label(label)
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .relative()
         .flex_none()
-        .w(px(38.))
-        .h(px(22.))
-        .p(px(2.))
+        .w(px(40.))
+        .h(px(24.))
         .rounded_full()
         .cursor_pointer()
-        .flex()
-        .when(on, |d| d.bg(theme.accent).justify_end())
-        .when(!on, |d| d.bg(off))
-        .child(div().size(px(18.)).rounded_full().bg(gpui::white()).shadow_sm())
+        .bg(off)
+        .child(div().absolute().inset_0().rounded_full().bg(accent).with_spring(
+            "track",
+            motion::spring(place),
+            |d, at| d.opacity(at.clamp(0., 1.)),
+        ))
+        .child(
+            div()
+                .absolute()
+                .top(px(2.))
+                .h(px(20.))
+                .rounded_full()
+                .bg(gpui::white())
+                .shadow_sm()
+                .with_spring("thumb", motion::spring(place), |d, at| {
+                    // 動いている間だけ、少し横に伸びる。
+                    let at = at.clamp(0., 1.);
+                    let stretch = 16. * at * (1. - at);
+                    d.w(px(20. + stretch)).left(px(2. + (16. - stretch) * at))
+                }),
+        )
 }
 
 /// 左右に動かすつまみ。`held` はつかんでいる間だけ真にする。
@@ -346,7 +393,7 @@ pub fn segment(
     theme: &Theme,
 ) -> Stateful<Div> {
     let label = label.into();
-    let hover = theme.ink(0.06);
+    let (hover, text) = (theme.ink(0.06), theme.text);
     div()
         .id(id)
         .role(Role::RadioButton)
@@ -358,19 +405,90 @@ pub fn segment(
         .flex()
         .items_center()
         .cursor_pointer()
-        .when(on, |d| d.bg(theme.accent).text_color(gpui::white()))
-        .when(!on, |d| d.hover(move |style| style.bg(hover)))
-        .child(source(label))
+        .when(!on, |d| d.hover(move |style| style.bg(hover)).active(|style| style.opacity(0.6)))
+        .child(div().child(source(label)).with_spring(
+            "label",
+            motion::spring(if on { 1. } else { 0. }),
+            move |d, at| d.text_color(blend(text, gpui::white(), at.clamp(0., 1.))),
+        ))
 }
 
-pub fn segments(theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .flex_wrap()
-        .max_w_full()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(px(10.))
-        .bg(theme.ink(0.06))
+/// 1つだけ選ぶものの並び。選んだ所へ、下地が滑って移る。
+#[derive(IntoElement)]
+pub struct Segments {
+    id: ElementId,
+    theme: Theme,
+    on: Option<usize>,
+    items: Vec<Stateful<Div>>,
+}
+
+pub fn segments(
+    id: impl Into<ElementId>,
+    theme: &Theme,
+    on: Option<usize>,
+    items: impl IntoIterator<Item = Stateful<Div>>,
+) -> Segments {
+    Segments { id: id.into(), theme: *theme, on, items: items.into_iter().collect() }
+}
+
+impl RenderOnce for Segments {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // 前に描いたときの、それぞれの場所。
+        let places = window.use_keyed_state(self.id.clone(), cx, |_, _| Vec::new());
+        let known: Vec<Bounds<Pixels>> = places.read(cx).clone();
+        let accent = self.theme.accent;
+        let on = self.on.filter(|on| *on < self.items.len());
+        let pill = on.map(|on| {
+            // 場所がわかるまでの1回は、下地を出さない。
+            let ready = known.len() == self.items.len();
+            div().absolute().rounded(px(8.)).bg(accent).when(!ready, |d| d.invisible()).with_spring(
+                ("pill", usize::from(ready)),
+                motion::spring(on as f32),
+                move |d, at| {
+                    if !ready {
+                        return d;
+                    }
+                    let at = at.clamp(0., (known.len() - 1) as f32);
+                    let (from, to) = (known[at.floor() as usize], known[at.ceil() as usize]);
+                    let part = at.fract();
+                    let mix = |a: Pixels, b: Pixels| a + (b - a) * part;
+                    d.left(mix(from.left(), to.left()))
+                        .top(mix(from.top(), to.top()))
+                        .w(mix(from.size.width, to.size.width))
+                        .h(mix(from.size.height, to.size.height))
+                },
+            )
+        });
+        div()
+            .id(self.id)
+            .relative()
+            .flex_none()
+            .max_w_full()
+            .p(px(2.))
+            .rounded(px(10.))
+            .bg(self.theme.ink(0.06))
+            .children(pill)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(2.))
+                    .on_children_prepainted(move |all, _, cx| {
+                        let Some(first) = all.first().map(|bounds| bounds.origin) else { return };
+                        let inset = point(px(2.), px(2.));
+                        let now: Vec<_> = all
+                            .iter()
+                            .map(|bounds| Bounds::new(bounds.origin - first + inset, bounds.size))
+                            .collect();
+                        if *places.read(cx) != now {
+                            places.update(cx, |places, cx| {
+                                *places = now;
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .children(self.items),
+            )
+    }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
     Bounds, Context, Corners, Entity, IntoElement, MouseButton, MouseDownEvent, Pixels,
@@ -42,6 +43,8 @@ pub struct Preview {
     /// 次に描くとき、見せる場所。
     target: Option<Place>,
     marked: Option<Place>,
+    /// 滑って向かっている先と、最後に動かした時刻。
+    goal: Option<(Pixels, Instant)>,
     _model: [Subscription; 2],
 }
 
@@ -66,7 +69,7 @@ impl Preview {
                 this.images.clear();
                 cx.notify();
             }
-            Event::Jump(_) => {}
+            Event::Jump(_) | Event::Exported(_) => {}
             Event::Reveal(place) => {
                 this.target = Some(*place);
                 this.marked = Some(*place);
@@ -85,6 +88,7 @@ impl Preview {
             shown: Vec::new(),
             target: None,
             marked: None,
+            goal: None,
             _model: [events, changes],
         }
     }
@@ -101,6 +105,7 @@ impl Preview {
         if event.modifiers.control {
             return self.zoom(Some(if delta.y > px(0.) { 1.1 } else { 1. / 1.1 }), cx);
         }
+        self.goal = None;
         self.scroll -= delta.y;
         self.side -= delta.x;
         cx.notify();
@@ -123,9 +128,20 @@ impl Preview {
                 (places.get(target.page), built.pdf.pages.get(target.page))
         {
             let y = place.top() + place.size.height * (target.y as f32 * POINT / height);
-            self.scroll = y - bounds.size.height * 0.35;
+            self.goal = Some((y - bounds.size.height * 0.35, Instant::now()));
         }
         let limit = (top - px(GAP - EDGE) - bounds.size.height).max(px(0.));
+        if let Some((goal, last)) = self.goal {
+            let (goal, now) = (goal.clamp(px(0.), limit), Instant::now());
+            // 近づくほど遅くなる。描く間隔が違っても、同じ速さに見える。
+            let part = 1. - (-12. * now.duration_since(last).as_secs_f32()).exp();
+            self.scroll += (goal - self.scroll) * part;
+            let near = (goal - self.scroll).abs() < px(0.5);
+            if near || cx.reduce_motion() {
+                self.scroll = goal;
+            }
+            self.goal = (!near && !cx.reduce_motion()).then_some((goal, now));
+        }
         self.scroll = self.scroll.clamp(px(0.), limit);
         let over = ((width - room) / 2.).max(px(0.));
         self.side = self.side.clamp(-over, over);
@@ -241,7 +257,14 @@ impl Render for Preview {
                 canvas(
                     move |bounds, window, cx| {
                         let scale = window.scale_factor();
-                        this.update(cx, |this, cx| this.arrange(bounds, scale, cx))
+                        let (shown, moving) = this.update(cx, |this, cx| {
+                            let shown = this.arrange(bounds, scale, cx);
+                            (shown, this.goal.is_some())
+                        });
+                        if moving {
+                            window.request_animation_frame();
+                        }
+                        shown
                     },
                     move |_, (pages, mark), window, _| {
                         for (place, image) in pages {
