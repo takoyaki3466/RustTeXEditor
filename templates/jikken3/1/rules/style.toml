@@ -68,3 +68,39 @@ basis = "confirmed"
 status = "verified"
 source = "執筆要領 5ページ h)"
 tests = ["frame-bad", "frame-ok"]
+
+[[rule]]
+id = "section-order"
+description = "節は「目的、原理、方法、予習課題、使用器具、実験結果、考察」の順に並べる"
+action = "section_order"
+titles = ["目的", "原理", "方法", "予習課題", "使用器具", "実験結果", "考察"]
+apply = "suggest_only"
+basis = "confirmed"
+status = "verified"
+source = "report.tex の節の構成"
+tests = ["order-ok", "order-bad"]
+
+[[rule]]
+id = "require-caption"
+description = "すべての図と表に題を付ける"
+action = "require_command"
+command = "caption"
+inside = ["figure", "table"]
+apply = "suggest_only"
+basis = "confirmed"
+status = "verified"
+required = true
+source = "執筆要領 5ページ c)"
+tests = ["figure-ok", "caption-missing"]
+
+[[rule]]
+id = "one-page"
+description = "図と表は、ページの途中で切らない"
+action = "one_page"
+targets = ["figure", "table"]
+apply = "suggest_only"
+basis = "confirmed"
+status = "verified"
+required = true
+source = "執筆要領 5ページ f)"
+tests = ["table-ok", "table-split"]

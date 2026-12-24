@@ -9,8 +9,9 @@ unreadable = []
 "format_2.tex" = "0d0968e665fe24daf4a838b0984b3d76c49a896fc05fb477f706873fb67ca822"
 
 [approval]
-time = 1798041376
+time = 1798084130
 digest = "9c7c1aaf8431c750248bc04730c533ef3ae932453708905d665564345d50b2f0"
+base = "a81fececb59f30c69e4b0dc7d7aa29ed53757bf3046ab874420079959c14c727"
 
 [[history]]
 time = 1798000000
@@ -18,4 +19,8 @@ what = "作成"
 
 [[history]]
 time = 1798041376
+what = "承認"
+
+[[history]]
+time = 1798084130
 what = "承認"

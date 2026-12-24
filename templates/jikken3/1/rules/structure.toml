@@ -34,11 +34,11 @@ description = "コードは listings で載せる"
 action = "code"
 backends = ["listings"]
 external = true
-page_break = true
+page_break = false
 apply = "preview_required"
 basis = "confirmed"
 status = "verified"
-source = "report.tex の例"
+source = "report.tex の例、執筆要領 5ページ f)"
 
 [[rule]]
 id = "url"

@@ -186,6 +186,25 @@ impl Context<'_> {
                     .map(|edits| Fix { safe, ..one("題を移す".into(), "", edits) })
                     .into_iter()
                     .collect(),
+                Action::ForbidCommand { command, replacement: Some(new) } => {
+                    let paths = self.project.reachable();
+                    let places = diagnostics::commands(self.project, &paths, command);
+                    self.replacing(&places, found, new, safe)
+                }
+                Action::RewriteCommand { command, before, to } => {
+                    let paths = self.project.reachable();
+                    let places = diagnostics::rewritten(self.project, &paths, command, before);
+                    self.replacing(&places, found, to, safe)
+                }
+                Action::TitleEnd { .. } => found
+                    .span
+                    .clone()
+                    .map(|span| {
+                        let edits = vec![Edit::new(span, String::new())];
+                        Fix { safe, ..one("消す".into(), "", edits) }
+                    })
+                    .into_iter()
+                    .collect(),
                 Action::ProtectRegion { from, to } => {
                     let fixed = (|| {
                         let original = (self.original)(file)?;
@@ -267,6 +286,34 @@ impl Context<'_> {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// 命令を `new` に変える。ほかにもあれば、すべて変える方法も出す。
+    fn replacing(
+        &self,
+        places: &[(&str, Span)],
+        found: &Diagnostic,
+        new: &str,
+        safe: bool,
+    ) -> Vec<Fix> {
+        let fix = |label: String, places: Vec<&(&str, Span)>| {
+            let mut edits: BTreeMap<String, Vec<Edit>> = BTreeMap::new();
+            for (path, span) in places {
+                let edit = Edit::new(span.clone(), format!("\\{new}"));
+                edits.entry((*path).to_owned()).or_default().push(edit);
+            }
+            Fix { label, risk: String::new(), edits, package: None, safe }
+        };
+        let here = places.iter().find(|(path, span)| {
+            found.file.as_deref() == Some(*path) && found.span.as_ref() == Some(span)
+        });
+        let Some(here) = here else { return Vec::new() };
+        let mut fixes = vec![fix(format!("\\{new} に変える"), vec![here])];
+        if places.len() > 1 {
+            let label = format!("{} か所をすべて \\{new} に変える", places.len());
+            fixes.push(fix(label, places.iter().collect()));
+        }
+        fixes
     }
 
     /// 文書全体の句読点をそろえる。引用やコードには触れない。
@@ -698,6 +745,31 @@ mod tests {
             let problem = found.iter().find(|d| d.rule == "r").unwrap();
             assert_eq!(applied(context, &context.fixes(problem)[0]), original);
         });
+    }
+
+    #[test]
+    fn commands_are_rewritten() {
+        let text = "\\documentclass{a}\\begin{document}\\section{目的。}図\\ref{a} 図\\ref{b} {\\bf x}\\end{document}";
+        let rules = [
+            "action = \"rewrite_command\"\ncommand = \"ref\"\nbefore = \"図\"\nto = \"fref\"",
+            "action = \"forbid_command\"\ncommand = \"bf\"\nreplacement = \"bfseries\"",
+            "action = \"forbid_command\"\ncommand = \"bf\"",
+            "action = \"title_end\"\ntargets = [\"heading\"]\nban = \"。\"",
+        ];
+        let results = rules.map(|action| {
+            with(text, &rule(action), None, |context, found| {
+                let found = found.iter().find(|d| d.origin != Origin::Static).unwrap();
+                let fixes = context.fixes(found);
+                fixes.iter().map(|fix| applied(context, fix)).collect::<Vec<_>>()
+            })
+        });
+        assert_eq!(
+            results[0],
+            [text.replacen("図\\ref", "\\fref", 1), text.replace("図\\ref", "\\fref")]
+        );
+        assert_eq!(results[1], [text.replace("\\bf", "\\bfseries")]);
+        assert!(results[2].is_empty());
+        assert_eq!(results[3], [text.replace('。', "")]);
     }
 
     #[test]

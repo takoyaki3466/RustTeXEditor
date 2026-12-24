@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::explain::explain;
 use crate::index::{Environment, Index, Problem, Span, is_code, is_tabular};
+use crate::lexer::Kind;
 use crate::project::{AssetKind, Project, RelationKind, is_style};
 use crate::rules::{Action, Facts, Position, Profile, Rule, Severity};
 use crate::texlog::{Message, Topic};
@@ -432,7 +433,141 @@ fn template(check: &mut Check<'_>, paths: &[String], profile: &Profile, facts: &
                     }
                 }
             }
+            Action::ForbidCommand { command, replacement } => {
+                for (path, span) in commands(project, paths, command) {
+                    let message = match replacement {
+                        Some(new) => format!("\\{command} の代わりに \\{new} を使います"),
+                        None => format!("\\{command} は使えません"),
+                    };
+                    check.rule(rule, Some((path, span)), message);
+                }
+            }
+            Action::RewriteCommand { command, before, to } => {
+                for (path, span) in rewritten(project, paths, command, before) {
+                    let message = format!("「{before}\\{command}」は \\{to} で書きます");
+                    check.rule(rule, Some((path, span)), message);
+                }
+            }
+            Action::RequireCommand { command, inside } => {
+                let used = commands(project, paths, command);
+                if inside.is_empty() && used.is_empty() {
+                    check.rule(rule, None, format!("\\{command} がありません"));
+                }
+                for path in paths.iter().filter(|_| !inside.is_empty()) {
+                    let Some(index) = project.index(path) else { continue };
+                    for part in index.environments.iter().filter(|e| {
+                        let name = e.name.trim_end_matches('*');
+                        inside.iter().any(|known| known == name)
+                    }) {
+                        let has = used.iter().any(|(file, span)| {
+                            *file == path
+                                && part.body.start <= span.start
+                                && span.end <= part.body.end
+                        });
+                        if !has {
+                            let message = format!("{} に \\{command} がありません", part.name);
+                            check.rule(rule, Some((path, part.span.clone())), message);
+                        }
+                    }
+                }
+            }
+            Action::SectionOrder { titles } => section_order(check, rule, paths, titles),
+            Action::TitleEnd { targets, ban } => {
+                for path in paths {
+                    let (Some(index), Some(document)) =
+                        (project.index(path), project.document(path))
+                    else {
+                        continue;
+                    };
+                    let has = |target: &str| targets.iter().any(|known| known == target);
+                    let headings = index.headings.iter().filter(|_| has("heading"));
+                    let captions = index.captions.iter().filter(|caption| {
+                        kind_of(project, &index, caption.environment).is_some_and(has)
+                    });
+                    let titles = headings
+                        .map(|heading| heading.title.clone())
+                        .chain(captions.filter_map(|c| Some(c.required(0)?.span.clone())));
+                    for title in titles {
+                        let text = document.text()[title.clone()].trim_end();
+                        let kept = text.trim_end_matches(|c| ban.contains(c));
+                        if kept.len() < text.len() {
+                            let span = title.start + kept.len()..title.start + text.len();
+                            let what = &text[kept.len()..];
+                            let message = format!("題の終わりに「{what}」は書きません");
+                            check.rule(rule, Some((path, span)), message);
+                        }
+                    }
+                }
+            }
+            Action::OnePage { targets } if targets.iter().any(|target| target == "table") => {
+                for path in paths {
+                    let Some(index) = project.index(path) else { continue };
+                    for table in index.environments.iter().filter(|e| e.name == "longtable") {
+                        let place = Some((path.as_str(), table.span.clone()));
+                        check.rule(rule, place, "表は、ページの途中で切りません");
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+}
+
+/// 定義の中を除いて、その命令を使っている所。
+pub fn commands<'a>(project: &Project, paths: &'a [String], name: &str) -> Vec<(&'a str, Span)> {
+    let mut found = Vec::new();
+    for path in paths {
+        let (Some(index), Some(document)) = (project.index(path), project.document(path)) else {
+            continue;
+        };
+        for (number, token) in index.tokens.iter().enumerate() {
+            if token.kind == Kind::Command
+                && document.text()[token.span()].strip_prefix('\\') == Some(name)
+                && !index.is_defined_inside(number)
+            {
+                found.push((path.as_str(), token.span()));
+            }
+        }
+    }
+    found
+}
+
+/// `before` に続けて書いた命令。範囲は `before` を含む。
+pub fn rewritten<'a>(
+    project: &Project,
+    paths: &'a [String],
+    command: &str,
+    before: &str,
+) -> Vec<(&'a str, Span)> {
+    commands(project, paths, command)
+        .into_iter()
+        .filter_map(|(path, span)| {
+            let head = project.document(path)?.text()[..span.start].strip_suffix(before)?;
+            Some((path, head.len()..span.end))
+        })
+        .collect()
+}
+
+/// 1つの文書にレポートをいくつか続けて書くときは、最初の題に戻った所から数え直す。
+fn section_order(check: &mut Check<'_>, rule: &Rule, paths: &[String], titles: &[String]) {
+    let project = check.project;
+    let mut last: Option<usize> = None;
+    let mut begun = false;
+    for path in paths {
+        let (Some(index), Some(document)) = (project.index(path), project.document(path)) else {
+            continue;
+        };
+        for heading in &index.headings {
+            let title = document.text()[heading.title.clone()].trim();
+            let Some(at) = titles.iter().position(|known| known == title) else { continue };
+            match last {
+                Some(before) if at < before && !(at == 0 && begun) => {
+                    let message = format!("「{title}」は「{}」の前に置きます", titles[before]);
+                    check.rule(rule, Some((path, heading.span.clone())), message);
+                }
+                _ => last = Some(at),
+            }
+            begun |= at == 0;
         }
     }
 }
@@ -808,6 +943,64 @@ mod tests {
             [("r1", Some(6)), ("r0", Some(3)), ("r2", Some(3)), ("r3", None)]
         );
         assert_eq!(found[0].origin, Origin::Template("t@1".into()));
+    }
+
+    #[test]
+    fn added_kinds_are_checked() {
+        const GOOD: &str = "basis = \"confirmed\"\nstatus = \"verified\"\n";
+        let rules = [
+            "id = \"order\"\naction = \"section_order\"\ntitles = [\"目的\", \"方法\", \"考察\"]",
+            "id = \"end\"\naction = \"title_end\"\ntargets = [\"heading\", \"table\"]\nban = \"。．\"",
+            "id = \"caption\"\naction = \"require_command\"\ncommand = \"caption\"\ninside = [\"table\"]",
+            "id = \"date\"\naction = \"require_command\"\ncommand = \"date\"",
+            "id = \"bf\"\naction = \"forbid_command\"\ncommand = \"bf\"\nreplacement = \"bfseries\"",
+            "id = \"fref\"\naction = \"rewrite_command\"\ncommand = \"ref\"\nbefore = \"図\"\nto = \"fref\"",
+            "id = \"whole\"\naction = \"one_page\"\ntargets = [\"table\"]",
+        ];
+        let rules: String = rules.iter().map(|rule| format!("[[rule]]\n{rule}\n{GOOD}")).collect();
+        let mut issues = Vec::new();
+        let rules = crate::rules::parse_rules(&rules, "a.toml", &mut issues);
+        assert!(issues.is_empty(), "{issues:?}");
+        let profile = Profile::merge(vec![rules]);
+        let check = |body: &str| {
+            let text = format!(
+                "\\documentclass{{a}}\n\\newcommand{{\\x}}{{\\bf 図\\ref{{a}}}}\n\\begin{{document}}\n{body}\n\\end{{document}}\n"
+            );
+            let folder = Folder::new(&[("main.tex", text.as_bytes())]);
+            let project = Project::open(&folder.0).unwrap();
+            let found = check(&project, &profile, &Facts::default());
+            let found = found.into_iter().filter(|d| matches!(d.origin, Origin::Template(_)));
+            let mut found: Vec<_> = found
+                .map(|d| (d.rule, d.span.map_or(String::new(), |span| text[span].to_owned())))
+                .collect();
+            found.sort();
+            found
+        };
+        let is = |body: &str, wanted: &[(&str, &str)]| {
+            let found = check(body);
+            let found: Vec<_> = found.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            assert_eq!(found, wanted, "{body}");
+        };
+        // 2つ目のレポートは、最初の題から数え直す。知らない節は、どこにあってもよい。
+        is(
+            "\\date{}\\section{目的}\\section{課題}\\section{方法}\\section{目的}\\section{考察}",
+            &[],
+        );
+        is(
+            "\\date{}\\section{考察}\\section{目的}\\section{方法}",
+            &[("order", "\\section{方法}"), ("order", "\\section{目的}")],
+        );
+        is("\\date{}\\section{目的。}", &[("end", "。")]);
+        is("% \\bf\n\\verb|\\bf| \\bf 表\\ref{a}", &[("bf", "\\bf"), ("date", "")]);
+        is("\\date{}図\\ref{a}", &[("fref", "図\\ref")]);
+        is(
+            "\\date{}\\begin{table*}\\end{table*}\\begin{table}\\caption{x．}\\end{table}",
+            &[("caption", "\\begin{table*}\\end{table*}"), ("end", "．")],
+        );
+        is(
+            "\\date{}\\begin{longtable}{l}a\\end{longtable}",
+            &[("whole", "\\begin{longtable}{l}a\\end{longtable}")],
+        );
     }
 
     #[test]

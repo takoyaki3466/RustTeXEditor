@@ -1098,6 +1098,9 @@ impl Root {
                 if root.is_some_and(|(text, index)| pages::two_columns(text, &index)) {
                     return Err("二段組の文書では、ページをまたぐ表にできません".into());
                 }
+                if keeps_tables(model) {
+                    return Err("このテンプレートでは、表をページの途中で切れません".into());
+                }
                 let heads = form.text("heads", cx);
                 let options = LongTable {
                     heads: heads.parse().map_err(|_| "見出しの行は、数で入れてください")?,
@@ -1469,6 +1472,12 @@ fn page_break(model: &crate::model::Model) -> Option<bool> {
         Action::Code { page_break, .. } => *page_break,
         _ => None,
     })
+}
+
+/// 表は、ページの途中で切らない決まりか。
+fn keeps_tables(model: &crate::model::Model) -> bool {
+    let stops = |action: &Action| matches!(action, Action::OnePage { targets } if targets.iter().any(|t| t == "table"));
+    model.profile.active(&model.facts).any(|rule| stops(&rule.action))
 }
 
 /// 載せているコードの最後の行。

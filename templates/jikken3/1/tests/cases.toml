@@ -118,3 +118,47 @@ source = '''
 \end{document}
 '''
 expect = ["code-frame"]
+
+[[case]]
+id = "order-ok"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\section{目的}\section{原理}\section{まとめ}\section{考察}
+\end{document}
+'''
+expect = []
+
+[[case]]
+id = "order-bad"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\section{考察}\section{方法}
+\end{document}
+'''
+expect = ["section-order"]
+
+[[case]]
+id = "caption-missing"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\begin{figure}\includegraphics{a}\end{figure}
+\end{document}
+'''
+expect = ["require-caption"]
+
+[[case]]
+id = "table-split"
+kind = "diagnose"
+source = '''
+\documentclass[a4paper,lualatex,ja=standard]{bxjsarticle}
+\begin{document}
+\begin{longtable}{l}a\end{longtable}
+\end{document}
+'''
+expect = ["one-page"]

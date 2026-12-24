@@ -410,6 +410,96 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     assert_eq!(copied, std::fs::read(fixture().join("report.tex")).unwrap(), "原本と違う");
 }
 
+/// 新しい版への引き継ぎと、共通の決まりの取り出し・継承。
+async fn kits(driver: &Driver, folder: &Path, cx: &mut AsyncApp) {
+    let root_file = "\\documentclass{jarticle}\n\\begin{document}\n\\end{document}\n";
+    let style = "\\newcommand{\\fref}[1]{図\\ref{#1}}\n";
+    let rule = |id: &str, body: &str, source: &str| {
+        format!(
+            "[[rule]]\nid = \"{id}\"\n{body}\nbasis = \"confirmed\"\nstatus = \"verified\"\nsource = \"{source}\"\n"
+        )
+    };
+    let rules = rule(
+        "depth",
+        "description = \"見出しは三階層まで\"\naction = \"heading_depth\"\nlevel = 4",
+        "main.tex",
+    ) + &rule(
+        "fref",
+        "description = \"図を参照する\"\naction = \"reference\"\ncommand = \"fref\"",
+        "kit.sty",
+    );
+    let make = |name: &str, style: &str| {
+        let place = folder.join(name).join("レポート");
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::write(place.join("main.tex"), root_file).unwrap();
+        std::fs::write(place.join("kit.sty"), style).unwrap();
+        folder.join(name)
+    };
+    let import = async |source: PathBuf, name: &'static str, cx: &mut AsyncApp| {
+        driver.with(cx, |root, _, cx| root.import(source, cx));
+        until("取り込みが終わる", 20, cx, |cx| {
+            driver.with(cx, |root, _, _| root.package_name() == Some(name))
+        })
+        .await;
+    };
+    // 前の年の版と、同じ決まりを持つ別の版を登録する。
+    for (name, id) in [("kit2025", "2025"), ("kitB", "b")] {
+        import(make(name, style), if id == "b" { "kitB" } else { "kit2025" }, cx).await;
+        let answer = folder.join(format!("answer-{id}"));
+        std::fs::create_dir_all(answer.join("rules")).unwrap();
+        std::fs::write(answer.join("rules/a.toml"), &rules).unwrap();
+        driver.with(cx, |root, _, cx| {
+            root.import_answer(answer, cx);
+            root.trust_rules(cx);
+            root.approve(cx);
+        });
+    }
+    let next = make("kit2026", &style.replace('図', "Fig."));
+    std::fs::write(next.join("レポート/要領.txt"), "2026年度").unwrap();
+    import(next, "kit2026", cx).await;
+    driver.with(cx, |root, _, cx| root.show_versions(cx));
+    driver.shot("28-versions", cx).await;
+    let old = driver.with(cx, |root, _, cx| {
+        let at = root.version_names().iter().position(|name| name == "kit2025").unwrap();
+        root.compare_with(Some(at), cx);
+        at
+    });
+    until("版を比べ終わる", 20, cx, |cx| {
+        driver.with(cx, |root, _, _| root.difference().is_some())
+    })
+    .await;
+    driver.shot("28a-difference", cx).await;
+    driver.with(cx, |root, _, cx| {
+        let found = root.difference().unwrap();
+        assert_eq!(found.carry, ["depth"]);
+        assert_eq!(found.recheck.len(), 1);
+        root.carry_rules(cx);
+        assert_eq!(root.package_name(), Some("kit2026"), "{old}");
+    });
+    driver.shot("28b-carried", cx).await;
+
+    driver.with(cx, |root, _, cx| {
+        root.show_templates(cx);
+        root.show_common(cx);
+        for key in ["kit2025@1", "kitb@1"] {
+            root.choose_common(key, cx);
+        }
+    });
+    driver.shot("29-common", cx).await;
+    driver.with(cx, |root, _, cx| {
+        root.make_common(cx);
+        assert_eq!(root.package_name(), Some("共通の決まり"));
+        root.approve(cx);
+    });
+    driver.shot("29a-made", cx).await;
+    driver.with(cx, |root, _, cx| {
+        root.inherit_common(cx);
+        let at = root.package_keys().iter().position(|key| key == "kit2025@2").unwrap();
+        root.open_package(at, cx);
+    });
+    driver.shot("29b-inherited", cx).await;
+}
+
 /// 図・表・コードを同時に開き、順に加えて、取り消す。
 async fn popups(driver: &Driver, cx: &mut AsyncApp) {
     let before = driver.text("report.tex", cx);
@@ -543,6 +633,9 @@ async fn pdf(driver: &Driver, folder: &Path, part: &str, cx: &mut AsyncApp) {
     let root = folder.join("文書/main.tex");
     driver.model(cx, |model, cx| model.open(&root, cx));
     driver.key("escape", cx);
+    if part == "kits" {
+        return kits(driver, folder, cx).await;
+    }
     driver.build(cx).await;
     match part {
         "live" => live(driver, folder, cx).await,
@@ -809,7 +902,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// 同時に進められる部分。それぞれ別の窓と、別のフォルダで動く。
-const PARTS: [&str; 4] = ["main", "live", "export", "fix"];
+const PARTS: [&str; 5] = ["main", "live", "export", "fix", "kits"];
 
 fn main() {
     let part = std::env::var("TE_PART").unwrap_or_default();

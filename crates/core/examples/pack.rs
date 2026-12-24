@@ -60,7 +60,7 @@ fn main() {
     println!("{id} {:?}", outcome.pdf);
     assert!(outcome.success(), "PDF ができない");
     let time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    if !package.is_approved() {
+    if !package.is_approved() || library.is_outdated(&package) {
         package.approve(&report, time).expect("承認");
     }
 }

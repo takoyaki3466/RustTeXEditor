@@ -158,6 +158,35 @@ pub enum Action {
         allowed: Vec<TableFix>,
         smallest: String,
     },
+    /// 使ってはいけない命令。代わりがあれば、そのまま置き換えられる。
+    ForbidCommand {
+        command: String,
+        replacement: Option<String>,
+    },
+    /// 必ず要る命令。`inside` があれば、その環境の1つずつに要る。
+    RequireCommand {
+        command: String,
+        inside: Vec<String>,
+    },
+    /// 節は、この順に並べる。ここにない節は、どこにあってもよい。
+    SectionOrder {
+        titles: Vec<String>,
+    },
+    /// 題の終わりに、この文字を書かない。
+    TitleEnd {
+        targets: Vec<String>,
+        ban: String,
+    },
+    /// `before` に続く `command` を、`before` ごと `to` に書き換える。
+    RewriteCommand {
+        command: String,
+        before: String,
+        to: String,
+    },
+    /// ページの途中で切らないもの。
+    OnePage {
+        targets: Vec<String>,
+    },
 }
 
 impl Action {
@@ -178,6 +207,12 @@ impl Action {
         "place_float",
         "url",
         "table_fixes",
+        "forbid_command",
+        "require_command",
+        "section_order",
+        "title_end",
+        "rewrite_command",
+        "one_page",
     ];
 
     /// 同じことを決める規則どうしの、衝突を見つけるための名前。
@@ -193,6 +228,11 @@ impl Action {
             Self::PlaceFloat { method, .. } => format!("float {}", method.name()),
             Self::TableFixes { .. } => "table".into(),
             Self::CaptionSpacing { .. } => "spacing".into(),
+            Self::ForbidCommand { command, .. } => format!("forbid {command}"),
+            Self::SectionOrder { .. } => "order".into(),
+            Self::TitleEnd { .. } => "title_end".into(),
+            Self::RewriteCommand { command, before, .. } => format!("rewrite {before} {command}"),
+            Self::OnePage { .. } => "one_page".into(),
             _ => return None,
         })
     }
@@ -482,6 +522,13 @@ fn parse_action(kind: &str, reader: &mut Reader<'_>) -> Option<Action> {
         }
         list
     };
+    let some = |reader: &mut Reader<'_>, key: &str, names: &[&str]| {
+        let list = choices(reader, key, names);
+        if list.is_empty() && !reader.failed {
+            reader.fail(format!("{key} がありません"));
+        }
+        list
+    };
     let package = |reader: &mut Reader<'_>| {
         let name = reader.text("package");
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -597,6 +644,36 @@ fn parse_action(kind: &str, reader: &mut Reader<'_>) -> Option<Action> {
                 Some("small".to_owned()),
             )?,
         },
+        "forbid_command" => Action::ForbidCommand {
+            command: command(reader, "command"),
+            replacement: match reader.table.contains_key("replacement") {
+                true => Some(command(reader, "replacement")),
+                false => None,
+            },
+        },
+        "require_command" => Action::RequireCommand {
+            command: command(reader, "command"),
+            inside: reader.list("inside"),
+        },
+        "section_order" => Action::SectionOrder {
+            titles: {
+                let titles = reader.list("titles");
+                if titles.len() < 2 && !reader.failed {
+                    reader.fail("titles は2つ以上書きます");
+                }
+                titles
+            },
+        },
+        "title_end" => Action::TitleEnd {
+            targets: some(reader, "targets", &["heading", "figure", "table"]),
+            ban: reader.required("ban"),
+        },
+        "rewrite_command" => Action::RewriteCommand {
+            command: command(reader, "command"),
+            before: reader.text("before"),
+            to: command(reader, "to"),
+        },
+        "one_page" => Action::OnePage { targets: some(reader, "targets", &["figure", "table"]) },
         _ => {
             if !kind.is_empty() {
                 reader.fail(format!("動作「{kind}」は使えません"));
@@ -615,6 +692,8 @@ pub struct Profile {
     pub rules: Vec<Rule>,
     /// 上の必須の規則と食い違うため、使わなかった規則。
     pub conflicts: Vec<Issue>,
+    /// 下の層で置き換えた規則。前が下、後ろが上。
+    pub replaced: Vec<(Rule, Rule)>,
 }
 
 impl Profile {
@@ -640,6 +719,9 @@ impl Profile {
                             ),
                         ));
                     } else if !upper.required || rule.required {
+                        if upper.package != rule.package {
+                            profile.replaced.push((rule.clone(), upper.clone()));
+                        }
                         profile.rules[at] = rule;
                     }
                 }
@@ -772,6 +854,11 @@ mod tests {
             "action = \"place_float\"\nmethod = \"fixed\"\noption = \"H]{x}\"",
             "action = \"url\"\ncommand = \"url\"\npackage = \"a}\\\\input{b\"",
             "action = \"table_fixes\"\nallowed = [\"delete\"]",
+            "action = \"forbid_command\"\ncommand = \"bf\"\nreplacement = \"a}b\"",
+            "action = \"rewrite_command\"\ncommand = \"ref\"",
+            "action = \"section_order\"\ntitles = [\"a\"]",
+            "action = \"title_end\"\ntargets = [\"heading\"]",
+            "action = \"one_page\"\ntargets = [\"code\"]",
         ] {
             let (rules, issues) = parse(&format!("[[rule]]\nid = \"a\"\n{body}\n"));
             assert!(rules.is_empty(), "{body}");

@@ -1,6 +1,7 @@
 //! PDF の上に縦に積むポップアップ。編集、問題、検索、設定などを、すべて同じ部品で出す。
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use super::compare::Compare;
 use super::form::Form;
 use super::grid::Grid;
 use super::templates::Detail;
+use super::versions::Versions;
 use super::works::Works;
 use super::{BAR, EDGE, HEADER, PAGE, Root, SIDEBAR};
 use crate::widgets::{glyph, icon, link, motion, tip};
@@ -52,6 +54,10 @@ pub(super) enum Body {
     Compare(Compare),
     Templates,
     Template(Detail),
+    /// テンプレートの、2つの版の違い。
+    Versions(Versions),
+    /// 共通の決まりを取り出すテンプレートを選ぶ。
+    Common(BTreeSet<String>),
     Options,
     Encodings,
     /// TeX の記録。行があれば、その行を開く。
@@ -93,6 +99,8 @@ impl Body {
             Self::Compare(_) => "compare",
             Self::Templates => "templates",
             Self::Template(_) => "template",
+            Self::Versions(_) => "versions",
+            Self::Common(_) => "common",
             Self::Options => "options",
             Self::Encodings => "encodings",
             Self::Log(_) => "log",
@@ -106,7 +114,14 @@ impl Body {
     }
 
     fn can_widen(&self) -> bool {
-        matches!(self, Self::Grid(_) | Self::Templates | Self::Template(_) | Self::Compare(_))
+        matches!(
+            self,
+            Self::Grid(_)
+                | Self::Templates
+                | Self::Template(_)
+                | Self::Compare(_)
+                | Self::Versions(_)
+        )
     }
 
     /// 対象の場所を除いて、同じものか。
@@ -483,6 +498,8 @@ impl Root {
             Body::Compare(_) => "PDF を比べる".into(),
             Body::Templates => "テンプレート".into(),
             Body::Template(detail) => detail.name().to_owned(),
+            Body::Versions(versions) => versions.title(),
+            Body::Common(_) => "共通の決まりを取り出す".into(),
             Body::Options => "設定".into(),
             Body::Encodings => "読める文を選んでください".into(),
             Body::Log(_) => "TeX の記録".into(),
@@ -669,6 +686,8 @@ impl Root {
             Body::Compare(compare) => self.render_compare(popup, compare, cx),
             Body::Templates => self.render_templates(popup, cx),
             Body::Template(detail) => self.render_template(popup, detail, cx),
+            Body::Versions(versions) => self.render_versions(popup, versions, cx),
+            Body::Common(chosen) => self.render_common(popup, chosen, cx),
             Body::Options => self.render_options(popup, cx),
             Body::Encodings => self.render_encodings(cx),
             Body::Log(line) => self.render_log(popup, *line, cx),

@@ -20,13 +20,17 @@ use crate::punctuation::{self, Place};
 use crate::rules::{
     Action, Issue, Profile, Punctuation, Reader, Rule, SCHEMA, Severity, Status, parse_rules,
 };
+use crate::versions;
 
 const MAX_FILES: usize = 5_000;
 const MAX_FILE: u64 = 100 * 1024 * 1024;
 const MAX_TOTAL: u64 = 400 * 1024 * 1024;
 /// 規則などの文字のファイル。
 const MAX_TEXT: u64 = 2 * 1024 * 1024;
-const DRAFTS: &str = ".drafts";
+pub(crate) const DRAFTS: &str = ".drafts";
+/// 前の版から引き継いだ規則と試験。AI の答えで上書きされないように、分けて置く。
+pub(crate) const CARRIED_RULES: &str = "rules/carried.toml";
+pub(crate) const CARRIED_CASES: &str = "tests/carried.toml";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Manifest {
@@ -71,6 +75,9 @@ pub struct Approval {
     pub time: u64,
     /// 承認したときの内容。
     pub digest: String,
+    /// 承認したときの、継承元の内容。継承していなければ空。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -90,7 +97,7 @@ pub struct Package {
     digest: String,
 }
 
-fn read_text(path: &Path) -> io::Result<String> {
+pub(crate) fn read_text(path: &Path) -> io::Result<String> {
     if fs::metadata(path)?.len() > MAX_TEXT {
         return Err(io::Error::other("大きすぎます"));
     }
@@ -218,7 +225,7 @@ impl Package {
                 issues.push(Issue::error(rule.id.clone(), "同じ ID の規則があります"));
             }
         }
-        for extra in ["conversion-guide.md", "tests/cases.toml"] {
+        for extra in ["conversion-guide.md", "tests/cases.toml", CARRIED_CASES] {
             contents.extend(fs::read(folder.join(extra)).unwrap_or_default());
         }
         let provenance = match read_text(&folder.join("provenance.toml")) {
@@ -291,7 +298,7 @@ impl Package {
         Some(recipe)
     }
 
-    fn save_provenance(&self) -> io::Result<()> {
+    pub(crate) fn save_provenance(&self) -> io::Result<()> {
         let text = toml::to_string(&self.provenance).map_err(io::Error::other)?;
         write_whole(&self.folder.join("provenance.toml"), text.as_bytes())
     }
@@ -301,7 +308,8 @@ impl Package {
         if self.has_errors() || !report.passed() {
             return Err(io::Error::other("検査に通っていないため、承認できません"));
         }
-        self.provenance.approval = Some(Approval { time, digest: self.digest.clone() });
+        self.provenance.approval =
+            Some(Approval { time, digest: self.digest.clone(), base: report.base.clone() });
         self.provenance.history.push(Event { time, what: "承認".into() });
         self.save_provenance()
     }
@@ -344,9 +352,9 @@ impl Package {
 
     /// 規則の間違い・依存・競合・試験を確かめる。コンパイルは含まない。
     pub fn validate(&self, library: &Library) -> Report {
-        let mut report = Report { issues: self.issues.clone(), cases: Vec::new() };
+        let mut report = Report { issues: self.issues.clone(), ..Report::default() };
         let mut add = |issue| report.issues.push(issue);
-        if self.manifest.engines.is_empty() {
+        if self.manifest.engines.is_empty() && !self.provenance.original.is_empty() {
             add(Issue::error("manifest.toml", "使えるエンジンがありません"));
         }
         for root in &self.manifest.roots {
@@ -357,7 +365,11 @@ impl Package {
         for path in self.changed_originals() {
             add(Issue::error(path, "原本が変わっています"));
         }
-        let ids: HashSet<&str> = self.rules.iter().map(|rule| rule.id.as_str()).collect();
+        let layers = library.layers(self);
+        let ids: HashSet<&str> = match &layers {
+            Ok(layers) => layers.iter().flatten().map(|rule| rule.id.as_str()).collect(),
+            Err(_) => self.rules.iter().map(|rule| rule.id.as_str()).collect(),
+        };
         let (cases, problems) = self.cases();
         problems.into_iter().for_each(&mut add);
         let known: HashSet<&str> = cases.iter().map(|case| case.id.as_str()).collect();
@@ -372,19 +384,31 @@ impl Package {
                 add(Issue::warning(rule.id.clone(), "試験がないまま、検証済みになっています"));
             }
         }
-        match library.layers(self) {
-            Ok(layers) => {
-                let profile = Profile::merge(layers);
+        report.base = library.base_digest(self);
+        match layers.map(Profile::merge) {
+            Ok(profile) => {
                 profile.conflicts.iter().cloned().for_each(&mut add);
                 report.cases = cases.iter().map(|case| self.run_case(case, &profile)).collect();
             }
-            Err(issue) => add(issue),
+            Err(issue) => report.issues.push(issue),
         }
         report
     }
 
+    /// 自分の試験を、`package` のものとして `profile` で動かす。
+    pub(crate) fn run_cases(&self, package: &Self, profile: &Profile) -> Vec<CaseResult> {
+        self.cases().0.iter().map(|case| package.run_case(case, profile)).collect()
+    }
+
     fn cases(&self) -> (Vec<Case>, Vec<Issue>) {
-        let place = "tests/cases.toml";
+        let (mut cases, mut issues) = self.cases_in("tests/cases.toml");
+        let (carried, problems) = self.cases_in(CARRIED_CASES);
+        cases.extend(carried);
+        issues.extend(problems);
+        (cases, issues)
+    }
+
+    fn cases_in(&self, place: &str) -> (Vec<Case>, Vec<Issue>) {
         let mut issues = Vec::new();
         let Ok(text) = read_text(&self.folder.join(place)) else { return (Vec::new(), issues) };
         #[derive(Deserialize)]
@@ -446,6 +470,12 @@ fn can_test(action: &Action) -> bool {
             | Action::CaptionPosition { .. }
             | Action::RequireReference { .. }
             | Action::Punctuation { .. }
+            | Action::ForbidCommand { .. }
+            | Action::RequireCommand { .. }
+            | Action::SectionOrder { .. }
+            | Action::TitleEnd { .. }
+            | Action::RewriteCommand { .. }
+            | Action::OnePage { .. }
     )
 }
 
@@ -498,6 +528,8 @@ pub struct CaseResult {
 pub struct Report {
     pub issues: Vec<Issue>,
     pub cases: Vec<CaseResult>,
+    /// 検証したときの、継承元の内容。
+    pub base: String,
 }
 
 impl Report {
@@ -598,10 +630,24 @@ impl Library {
         Ok(layers)
     }
 
+    /// 継承元すべての内容をまとめたハッシュ。継承していなければ空。
+    pub(crate) fn base_digest(&self, package: &Package) -> String {
+        let mut whole = String::new();
+        let mut seen = vec![package.key()];
+        let mut next = package.manifest.extends.clone();
+        while let Some(key) = next.filter(|key| !seen.contains(key)) {
+            let Some(parent) = self.find(&key) else { return "なし".into() };
+            whole += &parent.digest;
+            seen.push(key);
+            next = parent.manifest.extends;
+        }
+        if whole.is_empty() { whole } else { hex(&digest(whole.as_bytes())) }
+    }
+
     pub fn profile(&self, package: &Package) -> Profile {
         self.layers(package)
             .map(Profile::merge)
-            .unwrap_or_else(|issue| Profile { rules: Vec::new(), conflicts: vec![issue] })
+            .unwrap_or_else(|issue| Profile { conflicts: vec![issue], ..Profile::default() })
     }
 
     /// フォルダか zip を取り込み、確認待ちとして置く。元のファイルは変えない。
@@ -718,6 +764,20 @@ impl Library {
         Ok(written)
     }
 
+    /// 前の版との違いを添えて、AI に渡すものを書き出す。
+    pub fn export_difference(
+        &self,
+        old: &Package,
+        new: &Package,
+        target: &Path,
+    ) -> io::Result<Vec<String>> {
+        let text = versions::describe(old, &versions::compare(self, old, new))?;
+        let mut written = self.export_request(new, target)?;
+        fs::write(target.join("差分.md"), text)?;
+        written.push("差分.md".into());
+        Ok(written)
+    }
+
     /// AI の答えを取り込む。規則はすべて未確認に戻し、承認も外す。
     pub fn import_answer(
         &self,
@@ -737,7 +797,12 @@ impl Library {
             let name = entry.file_name().to_string_lossy().into_owned();
             let stem = name.strip_suffix(".toml").unwrap_or("");
             if entry.file_type()?.is_file() && is_id(stem) {
-                files.push((format!("rules/{name}"), read_text(&entry.path())?));
+                // 引き継いだ規則のファイルには、重ねない。
+                let place = match format!("rules/{name}") {
+                    place if place == CARRIED_RULES => "rules/answer.toml".to_owned(),
+                    place => place,
+                };
+                files.push((place, read_text(&entry.path())?));
             }
         }
         let rules: Vec<String> = files
@@ -766,6 +831,16 @@ impl Library {
         }
         let mut manifest = package.manifest.clone();
         manifest.rules = rules;
+        let mut answered = Vec::new();
+        for (name, text) in files.iter().filter(|(name, _)| name.starts_with("rules/")) {
+            let found = parse_rules(text, name, &mut Vec::new());
+            answered.extend(found.into_iter().map(|rule| rule.id));
+        }
+        if versions::settle_carried(&package.folder, &answered)?
+            && !manifest.rules.iter().any(|file| file == CARRIED_RULES)
+        {
+            manifest.rules.push(CARRIED_RULES.into());
+        }
         write_whole(&package.folder.join("manifest.toml"), write_manifest(&manifest).as_bytes())?;
         let mut next = Package::load(&package.folder)?;
         next.provenance.method = "ai".into();
@@ -852,7 +927,7 @@ fn folders_in(folder: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)?.flatten() {
         let target = to.join(entry.file_name());
@@ -866,7 +941,7 @@ fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn store_original(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn store_original(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
     let path = folder.join(path);
     if fs::read(&path).is_ok_and(|known| known == bytes) {
         return Ok(());
@@ -1004,7 +1079,7 @@ fn unpack(
     Ok(())
 }
 
-fn sources(files: &[(String, Vec<u8>)]) -> impl Iterator<Item = (&String, String)> {
+pub(crate) fn sources(files: &[(String, Vec<u8>)]) -> impl Iterator<Item = (&String, String)> {
     files.iter().filter_map(|(path, bytes)| {
         let extension = path.rsplit_once('.')?.1.to_ascii_lowercase();
         if !matches!(extension.as_str(), "tex" | "sty" | "cls") {
@@ -1092,7 +1167,7 @@ fn guess_rules(files: &[(String, Vec<u8>)]) -> String {
     text
 }
 
-fn write_manifest(manifest: &Manifest) -> String {
+pub(crate) fn write_manifest(manifest: &Manifest) -> String {
     let mut table = Table::new();
     let mut engine = Table::new();
     let mut requires = Table::new();
@@ -1144,7 +1219,8 @@ fn request() -> &'static str {
      守ること：\n\n\
      - 資料にはっきり書いてあることだけを `basis = \"confirmed\"` とし、`source` にファイル名と場所を書く。推定は `inferred`、わからないことは `unverified`。\n\
      - `書き方.md` にない動作は使わない。コマンドやプログラムの実行は書かない。\n\
-     - `original/` は変えない。\n"
+     - `original/` は変えない。\n\
+     - `差分.md` があれば、前の版から変わった所と、確かめ直す規則が書いてある。\n"
 }
 
 fn schema_guide() -> String {
@@ -1182,7 +1258,13 @@ fn schema_guide() -> String {
          | code | backends（listings / minted）, external, page_break |\n\
          | place_float | method（near / barrier / fixed）, option, package |\n\
          | url | command, package |\n\
-         | table_fixes | allowed（wrap / column_width / column_space / font_size / shrink / landscape / split）, smallest |\n\n\
+         | table_fixes | allowed（wrap / column_width / column_space / font_size / shrink / landscape / split）, smallest |\n\
+         | forbid_command | command, replacement（代わりの命令。省ける） |\n\
+         | require_command | command, inside（環境の名前。省くと、文書に1つあればよい） |\n\
+         | section_order | titles（この順に並べる） |\n\
+         | title_end | targets（heading / figure / table）, ban（題の終わりに書かない文字） |\n\
+         | rewrite_command | command, before（前の文字。省ける）, to（before と command を to にする） |\n\
+         | one_page | targets（figure / table。ページの途中で切らない） |\n\n\
          試験：\n\n\
          ```toml\n\
          [[case]]\n\
@@ -1201,7 +1283,7 @@ fn schema_guide() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::project::tests::Folder;
     use std::io::Write;
@@ -1250,7 +1332,7 @@ mod tests {
     }
 
     /// 読み取り専用のままだと、作業フォルダを消せない。
-    fn make_writable(folder: &Path) {
+    pub(crate) fn make_writable(folder: &Path) {
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             if entry.path().is_dir() {
                 make_writable(&entry.path());

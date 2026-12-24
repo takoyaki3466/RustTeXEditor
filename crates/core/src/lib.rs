@@ -25,3 +25,4 @@ pub mod table;
 pub mod template;
 pub mod texlog;
 pub mod url;
+pub mod versions;

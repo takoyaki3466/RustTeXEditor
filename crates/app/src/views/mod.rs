@@ -10,8 +10,10 @@ mod looks;
 mod options;
 mod popup;
 mod templates;
+mod versions;
 mod works;
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -146,6 +148,8 @@ pub struct Root {
     /// 起動したときに戻す画面。
     view: String,
     packages: Vec<Package>,
+    /// 継承元が、承認の後に変わったもの。
+    outdated: BTreeSet<String>,
     /// 貼り付けたばかりの URL。
     pasted: Option<Range<usize>>,
     sliding: bool,
@@ -265,6 +269,7 @@ impl Root {
             kind: model_kind,
             view,
             packages: Vec::new(),
+            outdated: BTreeSet::new(),
             pasted: None,
             sliding: false,
             refocus: None,

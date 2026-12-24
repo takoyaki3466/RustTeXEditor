@@ -12,8 +12,8 @@ unreadable = []
 "report.tex" = "b98dae68c0a2333e8d56d1c4e7b4ff0849208b2c1b49fbaa183f995cc30a1663"
 
 [approval]
-time = 1798041390
-digest = "ef7804fffe67549ab1c3ae885a214b8f1d1197312b3d35c3d222050732583bda"
+time = 1798084145
+digest = "f2d7ba66d6a51c9eabd8fd9658b8767c95332c408622ce4ed4a6f5b8dfdc3cc3"
 
 [[history]]
 time = 1798000000
@@ -21,4 +21,8 @@ what = "作成"
 
 [[history]]
 time = 1798041390
+what = "承認"
+
+[[history]]
+time = 1798084145
 what = "承認"
