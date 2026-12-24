@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{AppContext, Context, Task};
+use te_core::compare::{self, Base, Counts};
 use te_core::diagnostics::{self, Diagnostic, Origin};
 use te_core::engine::{self, Job, Outcome, Recipe, Toolchain};
 use te_core::live::{self, CopyError};
@@ -555,6 +556,12 @@ impl Model {
         let result = made.place(settings, &folder, &name);
         if let Err(error) = project.save_settings() {
             log::error!("文書の設定を保存できない: {error}");
+        }
+        if result.is_ok() {
+            let counts = Counts::of(&self.compiled);
+            if let Err(error) = compare::keep(&project.folder, Base::Output, made.pdf(), counts) {
+                log::error!("比べる PDF を残せない: {error}");
+            }
         }
         match result {
             Ok(path) => {

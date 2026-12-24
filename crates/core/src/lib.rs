@@ -2,6 +2,7 @@
 
 pub mod bibliography;
 pub mod code;
+pub mod compare;
 pub mod diagnostics;
 pub mod document;
 pub mod encoding;

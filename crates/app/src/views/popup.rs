@@ -12,6 +12,7 @@ use gpui::{
 use te_core::diagnostics::Diagnostic;
 
 use super::changes::{Proposal, Source, Stamp};
+use super::compare::Compare;
 use super::form::Form;
 use super::grid::Grid;
 use super::templates::Detail;
@@ -47,6 +48,8 @@ pub(super) enum Body {
     Search,
     /// 参考文献の一覧。
     Works(Works),
+    /// PDF の比較。
+    Compare(Compare),
     Templates,
     Template(Detail),
     Options,
@@ -87,6 +90,7 @@ impl Body {
             Self::Width => "width",
             Self::Search => "search",
             Self::Works(_) => "works",
+            Self::Compare(_) => "compare",
             Self::Templates => "templates",
             Self::Template(_) => "template",
             Self::Options => "options",
@@ -102,7 +106,7 @@ impl Body {
     }
 
     fn can_widen(&self) -> bool {
-        matches!(self, Self::Grid(_) | Self::Templates | Self::Template(_))
+        matches!(self, Self::Grid(_) | Self::Templates | Self::Template(_) | Self::Compare(_))
     }
 
     /// 対象の場所を除いて、同じものか。
@@ -211,7 +215,10 @@ impl Root {
 
     fn take(&mut self, id: usize, cx: &mut Context<Self>) -> Option<Popup> {
         let at = self.popups.iter().position(|popup| popup.id == id)?;
-        let popup = self.popups.remove(at);
+        let mut popup = self.popups.remove(at);
+        if let Body::Compare(compare) = &mut popup.body {
+            compare.release(cx);
+        }
         self.fade(id, at, cx);
         self.drop_diagrams(cx);
         if self.active == Some(id) {
@@ -473,6 +480,7 @@ impl Root {
             Body::Width => "表の幅を収める".into(),
             Body::Search => "検索".into(),
             Body::Works(_) => "文献".into(),
+            Body::Compare(_) => "PDF を比べる".into(),
             Body::Templates => "テンプレート".into(),
             Body::Template(detail) => detail.name().to_owned(),
             Body::Options => "設定".into(),
@@ -658,6 +666,7 @@ impl Root {
             Body::Width => self.render_width(popup, cx),
             Body::Search => self.render_search(popup, cx),
             Body::Works(works) => self.render_works(popup, works, cx),
+            Body::Compare(compare) => self.render_compare(popup, compare, cx),
             Body::Templates => self.render_templates(popup, cx),
             Body::Template(detail) => self.render_template(popup, detail, cx),
             Body::Options => self.render_options(popup, cx),

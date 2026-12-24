@@ -12,6 +12,8 @@ use windows::core::Result;
 #[derive(Clone)]
 pub struct Pdf {
     inner: PdfDocument,
+    /// 読んだ中身。比べる元として残すときに使う。
+    pub bytes: Arc<Vec<u8>>,
     pub pages: Arc<Vec<(f32, f32)>>,
     /// 指定した幅に対して、実際にできる絵の幅。画面の拡大率が掛かることがある。
     ratio: f32,
@@ -33,7 +35,8 @@ impl Pdf {
                 Ok((size.Width, size.Height))
             })
             .collect::<Result<_>>()?;
-        let mut pdf = Self { inner, pages: Arc::new(pages), ratio: 1. };
+        let bytes = Arc::new(bytes.to_vec());
+        let mut pdf = Self { inner, bytes, pages: Arc::new(pages), ratio: 1. };
         const PROBE: u32 = 120;
         pdf.ratio = pdf.bitmap(0, PROBE)?.width() as f32 / PROBE as f32;
         Ok(pdf)

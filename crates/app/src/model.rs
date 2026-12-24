@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Task};
+use te_core::compare::{self, Base, Counts};
 use te_core::diagnostics::{self, Diagnostic};
 use te_core::document::Edit;
 use te_core::engine;
@@ -354,6 +355,13 @@ impl Model {
             self.shift(&path, line, moved);
         }
         self.before = self.built.as_ref().map(|built| (built.pdf.pages.len(), count));
+        if let Some((project, built)) = self.project.as_ref().zip(self.built.as_ref()) {
+            let counts = Counts::of(&self.compiled);
+            let kept = compare::keep(&project.folder, Base::Before, &built.pdf.bytes, counts);
+            if let Err(error) = kept {
+                log::error!("比べる PDF を残せない: {error}");
+            }
+        }
         self.notice = None;
         self.check();
         self.rescue(count);

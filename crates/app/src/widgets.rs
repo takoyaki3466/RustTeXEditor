@@ -25,6 +25,7 @@ pub mod glyph {
     pub const DOWN: &str = "\u{E70D}";
     pub const CHECK: &str = "\u{E73E}";
     pub const SEARCH: &str = "\u{E721}";
+    pub const LEFT: &str = "\u{E76B}";
     pub const RIGHT: &str = "\u{E76C}";
 }
 

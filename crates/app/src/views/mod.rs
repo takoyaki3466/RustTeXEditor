@@ -1,6 +1,7 @@
 //! 窓の中身。左に構成、中央にソース、右に PDF。
 
 mod changes;
+mod compare;
 mod diagrams;
 mod export;
 mod form;
@@ -194,7 +195,15 @@ impl Root {
             if let Event::Exported(result) = event {
                 this.exported(result, cx);
             }
+            if matches!(event, Event::PdfChanged) {
+                this.start_compare(cx);
+            }
             if matches!(event, Event::Opened) {
+                for popup in &mut this.popups {
+                    if let Body::Compare(compare) = &mut popup.body {
+                        compare.release(cx);
+                    }
+                }
                 this.export = None;
                 let undecided =
                     model.read(cx).project.as_ref().is_some_and(|p| !p.undecided.is_empty());
@@ -589,7 +598,7 @@ impl Root {
     /// PDF を右ボタンで押したとき。
     fn pdf_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         let live = self.model.read(cx).settings.live;
-        let items = vec![
+        let mut items = vec![
             MenuItem {
                 label: "入力に合わせて更新".into(),
                 checked: live,
@@ -605,6 +614,14 @@ impl Root {
                 run: Rc::new(|this, _, cx| this.model.update(cx, |model, cx| model.build(cx))),
             },
         ];
+        if !self.bases(cx).is_empty() {
+            items.push(MenuItem {
+                label: "前の PDF と比べる".into(),
+                checked: false,
+                apart: true,
+                run: Rc::new(|this, _, cx| this.show_compare(cx)),
+            });
+        }
         self.menu = Some((at, items));
         cx.notify();
     }

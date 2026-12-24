@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use gpui::{AnyWindowHandle, AppContext, AsyncApp, ClipboardItem, Entity, Keystroke, WindowHandle};
+use te_core::document::Edit;
 use te_core::engine::Toolchain;
 use te_core::table::Change;
 use tex_editor::model::Model;
@@ -714,6 +715,32 @@ async fn pages(driver: &Driver, cx: &mut AsyncApp) {
         model.undo(false, cx);
     });
     assert_eq!(driver.text("report.tex", cx), before);
+    until("元に戻した本文で組み終わる", 60, cx, |cx| fresh(cx)).await;
+    compare(driver, cx).await;
+}
+
+/// 後ろのページの1語だけを変えて組み、違うページだけが出ることを確かめる。
+async fn compare(driver: &Driver, cx: &mut AsyncApp) {
+    let text = driver.text("report.tex", cx);
+    let word = "明るさ";
+    let at = text.rfind(word).unwrap();
+    let edit = Edit { range: at..at + word.len(), text: "大きさ".into() };
+    let edits = [("report.tex".to_owned(), vec![edit])].into();
+    assert!(driver.model(cx, |model, cx| model.apply(edits, "1語を変える", cx)));
+    until("1語を変えて組み終わる", 60, cx, |cx| {
+        driver.model(cx, |model, _| !model.is_building() && !model.is_stale())
+    })
+    .await;
+    let pages = driver.model(cx, |model, _| model.built.as_ref().unwrap().pdf.pages.len());
+    assert!(pages > 1);
+    driver.with(cx, |root, _, cx| root.show_compare(cx));
+    let compared = |cx: &mut AsyncApp| driver.with(cx, |root, _, _| root.compared());
+    until("比べ終わる", 20, cx, |cx| compared(cx).is_some()).await;
+    assert_eq!(compared(cx).unwrap(), [(Some(pages - 1), Some(pages - 1))]);
+    pause(cx, 600).await;
+    driver.shot("22-compare", cx).await;
+    driver.key("escape", cx);
+    driver.model(cx, |model, cx| model.undo(false, cx));
 }
 
 /// 長い文書で、1字を入れてから描き終わるまでと、調べ直しの時間を測る（`TE_MEASURE`）。
