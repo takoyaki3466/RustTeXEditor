@@ -315,7 +315,7 @@ impl Package {
         self.save_provenance()
     }
 
-    /// 原本を写して、新しい文書を作る。すでに中身のあるフォルダには作らない。
+    /// 原本を写して、`target` に新しい文書を置く。同じ名前のファイルがあれば、何も置かない。
     pub fn create_document(&self, target: &Path) -> io::Result<PathBuf> {
         if !self.has_original() {
             return Err(io::Error::other("原本を取り込んでいません"));
@@ -1319,7 +1319,7 @@ pub(crate) mod tests {
         let root = package.create_document(&target).unwrap();
         fs::write(&root, "変更").unwrap();
         assert!(package.changed_originals().is_empty());
-        assert!(package.create_document(&target).is_err(), "中身のあるフォルダには作らない");
+        assert!(package.create_document(&target).is_err(), "同じ名前のファイルがあれば作らない");
         assert_eq!(Project::open(&target).unwrap().settings.template, Some(package.key()));
         make_writable(&folder.0);
     }

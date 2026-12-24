@@ -640,11 +640,22 @@ impl Model {
     }
 }
 
-/// 出力する場所と、拡張子のない名前。
+/// 最初に読むファイルのあるフォルダ。
+pub fn beside(folder: &Path, root: Option<&str>) -> PathBuf {
+    match root.and_then(|root| root.rsplit_once('/')) {
+        // 「/」が混ざると、エクスプローラーで開けない。
+        Some((inside, _)) => {
+            inside.split('/').fold(folder.to_owned(), |path, name| path.join(name))
+        }
+        None => folder.to_owned(),
+    }
+}
+
+/// 出力する場所と、拡張子のない名前。場所は、選んでいなければ最初に読むファイルの隣。
 pub fn target(settings: &output::Settings, folder: &Path, root: Option<&str>) -> (PathBuf, String) {
     let stem = Path::new(root.unwrap_or("main")).file_stem().map(|s| s.to_string_lossy());
     let name = settings.name.clone().or(stem.map(|s| s.into_owned())).unwrap_or_default();
-    (settings.folder.clone().unwrap_or_else(|| folder.to_owned()), name)
+    (settings.folder.clone().unwrap_or_else(|| beside(folder, root)), name)
 }
 
 fn is_reference(found: &Diagnostic) -> bool {
@@ -680,4 +691,21 @@ fn old_pdf(folder: &Path, root: &str, files: &[String]) -> Option<Old> {
     let pdf = Pdf::load(&std::fs::read(path).ok()?).ok()?;
     let sync = Sync::load(&beside.with_extension("synctex.gz")).ok().map(Arc::new);
     Some((pdf, sync, base, fresh))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pdf_goes_beside_the_root() {
+        let mut settings = output::Settings::default();
+        let place = |settings: &_, root| target(settings, Path::new("C:/a"), Some(root));
+        assert_eq!(place(&settings, "main.tex"), ("C:/a".into(), "main".into()));
+        assert_eq!(place(&settings, "tex/b/r.tex"), ("C:/a/tex/b".into(), "r".into()));
+        let shown = beside(Path::new(r"C:\a"), Some("tex/b/r.tex")).display().to_string();
+        assert_eq!(shown, r"C:\a\tex\b");
+        settings.folder = Some("D:/out".into());
+        assert_eq!(place(&settings, "tex/b/r.tex").0, PathBuf::from("D:/out"));
+    }
 }

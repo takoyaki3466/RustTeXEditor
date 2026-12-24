@@ -1,19 +1,19 @@
-//! 「新しい文書」の画面。空の文書かテンプレートから、新しいフォルダに作る。
+//! 「新しい文書」の画面。空の文書かテンプレートを、選んだフォルダに置く。
 
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, Entity, Focusable, PathPromptOptions, Role, ScrollHandle, Subscription,
-    Window, div, prelude::*, px,
+    AnyElement, Context, FocusHandle, Focusable, Role, ScrollHandle, Window, div, prelude::*, px,
 };
 use te_core::create::{self, BLANK_START};
 use te_core::template::Package;
 
 use super::Root;
 use super::export::{centered, line, sheet};
-use crate::input::{Changed, TextInput};
-use crate::system;
-use crate::widgets::{button, glyph, icon, input_box, link, source};
+use crate::widgets::{button, glyph, icon, link, source};
+
+/// 文字の入力欄がないので、Enter をこの画面で受ける。
+pub(super) const CONTEXT: &str = "Create";
 
 pub struct Dialog {
     /// 使えるテンプレート。
@@ -21,12 +21,9 @@ pub struct Dialog {
     /// 元にするテンプレート。なければ空の文書。
     chosen: Option<usize>,
     list: ScrollHandle,
-    name: Entity<TextInput>,
-    /// こちらで入れた名前。書き換えられていたら、もう変えない。
-    suggested: String,
-    place: PathBuf,
+    focus: FocusHandle,
+    place: Option<PathBuf>,
     message: Option<String>,
-    _changes: Subscription,
 }
 
 impl Root {
@@ -45,74 +42,36 @@ impl Root {
                 && !package.manifest.roots.is_empty()
                 && !library.is_outdated(package)
         });
-        let place = model.settings.place.clone().filter(|place| place.is_dir());
         let chosen = key.and_then(|key| packages.iter().position(|package| package.key() == key));
-        let name = cx.new(|cx| TextInput::new("", cx));
-        window.focus(&name.focus_handle(cx), cx);
-        let changes = cx.subscribe(&name, |this, _, _: &Changed, cx| {
-            if let Some(dialog) = &mut this.create {
-                dialog.message = None;
-            }
-            cx.notify();
-        });
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         self.menu = None;
         self.create = Some(Dialog {
             packages,
             chosen,
             list: ScrollHandle::new(),
-            name,
-            suggested: String::new(),
-            place: place.unwrap_or_else(system::documents),
+            focus,
+            place: None,
             message: None,
-            _changes: changes,
         });
-        self.suggest_name(window, cx);
+        self.choose_base(chosen, cx);
     }
 
-    /// 自分で書いた名前でなければ、元にするものと場所に合わせる。
-    fn suggest_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = &mut self.create else { return };
-        dialog.message = None;
-        dialog.list.scroll_to_item(dialog.chosen.map_or(0, |number| number + 1));
-        if dialog.name.read(cx).text() == dialog.suggested {
-            let package = dialog.chosen.and_then(|number| dialog.packages.get(number));
-            let wanted = package.map_or("新しい文書", |package| &package.manifest.name);
-            dialog.suggested = create::free_name(&dialog.place, wanted);
-            dialog.name.update(cx, |name, cx| {
-                name.set_text(&dialog.suggested, window, cx);
-                name.select(window, cx);
-            });
+    fn choose_base(&mut self, chosen: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(dialog) = &mut self.create {
+            dialog.chosen = chosen;
+            dialog.message = None;
+            dialog.list.scroll_to_item(chosen.map_or(0, |number| number + 1));
         }
         cx.notify();
     }
 
-    fn choose_base(&mut self, chosen: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn create_in(&mut self, place: PathBuf, cx: &mut Context<Self>) {
         if let Some(dialog) = &mut self.create {
-            dialog.chosen = chosen;
+            dialog.place = Some(place);
+            dialog.message = None;
         }
-        self.suggest_name(window, cx);
-    }
-
-    pub fn create_in(&mut self, place: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = &mut self.create {
-            dialog.place = place;
-        }
-        self.suggest_name(window, cx);
-    }
-
-    fn pick_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = answer.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
-            let _ = this.update_in(cx, |this, window, cx| this.create_in(path, window, cx));
-        })
-        .detach();
+        cx.notify();
     }
 
     pub fn close_create(&mut self, cx: &mut Context<Self>) {
@@ -132,8 +91,8 @@ impl Root {
 
     fn try_create(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let Some(dialog) = &self.create else { return Ok(()) };
-        let name = create::folder_name(dialog.name.read(cx).text())?;
-        if !dialog.place.is_dir() {
+        let target = dialog.place.clone().ok_or("場所を選んでください")?;
+        if !target.is_dir() {
             return Err("この場所は見つかりません".into());
         }
         // 開いている文書を保存できなければ、作らない。
@@ -143,7 +102,6 @@ impl Root {
             }
             Err(model.notice.clone().unwrap_or_else(|| "開いている文書を保存できません".into()))
         })?;
-        let target = dialog.place.join(name);
         let package = dialog.chosen.and_then(|number| dialog.packages.get(number));
         let made = match package {
             Some(package) => package.create_document(&target),
@@ -156,12 +114,11 @@ impl Root {
                 None => error.to_string(),
             }
         })?;
-        let (blank, place) = (package.is_none(), dialog.place.clone());
+        let blank = package.is_none();
         self.close_create(cx);
         // すぐに書き始められるように、前に閉じたときの画面は戻さない。
         self.view.clear();
         self.model.update(cx, |model, cx| {
-            model.change_settings(cx, |settings| settings.place = Some(place));
             model.open(&root, cx);
             // 開けなかったときは、前の文書のままになっている。
             let same = |project: &te_core::project::Project| {
@@ -178,7 +135,6 @@ impl Root {
     pub(super) fn render_create(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let dialog = self.create.as_ref()?;
         let theme = self.theme;
-        let name = input_box(&dialog.name, &theme, cx);
         let packages = &dialog.packages;
         let labels = packages.iter().map(|package| {
             let same = |other: &&Package| other.manifest.name == package.manifest.name;
@@ -209,11 +165,9 @@ impl Root {
                 .map(|d| if on { d.bg(theme.ink(0.08)) } else { d.hover(move |s| s.bg(hover)) })
                 .child(div().flex_1().min_w_0().truncate().child(label))
                 .when(on, |d| d.child(icon(glyph::CHECK, 12.).text_color(theme.accent)))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.choose_base(chosen, window, cx)),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_base(chosen, cx)))
         });
-        let place = dialog.place.display().to_string();
+        let place = dialog.place.as_ref().map(|place| source(place.display().to_string()));
         let card = sheet(
             "create",
             "新しい文書",
@@ -222,6 +176,8 @@ impl Root {
                 this.close_create(cx);
             }),
         )
+        .key_context(CONTEXT)
+        .track_focus(&dialog.focus)
         .child(
             div()
                 .id("bases")
@@ -239,13 +195,11 @@ impl Root {
                 .children(rows),
         )
         .child(div().h(px(12.)))
-        .child(line("名前").child(name))
-        .child(
-            line("場所").child(div().flex_1().min_w_0().truncate().child(source(place))).child(
-                link("create-place", "選ぶ", &theme)
-                    .on_click(cx.listener(|this, _, window, cx| this.pick_place(window, cx))),
-            ),
-        )
+        .child(line("場所").child(div().flex_1().min_w_0().truncate().children(place)).child(
+            link("create-place", "選ぶ", &theme).on_click(cx.listener(|this, _, _, cx| {
+                this.pick(true, cx, |this, path, cx| this.create_in(path, cx));
+            })),
+        ))
         .child(
             div()
                 .pt(px(18.))
@@ -290,23 +244,19 @@ impl Root {
         self.create.as_ref()?.message.as_deref()
     }
 
-    pub fn create_name(&self, cx: &gpui::App) -> Option<String> {
-        Some(self.create.as_ref()?.name.read(cx).text().to_owned())
-    }
-
-    pub fn name_create(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = &self.create {
-            dialog.name.update(cx, |input, cx| input.set_text(name, window, cx));
-        }
-    }
-
     /// 元にするものを名前で選ぶ。`None` は空の文書。
-    pub fn base_create(&mut self, name: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn base_create(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
         let Some(dialog) = &self.create else { return };
         let chosen = name.map(|name| {
             let found = dialog.packages.iter().position(|package| package.manifest.name == name);
             found.unwrap_or_else(|| panic!("選べない：{name}"))
         });
-        self.choose_base(chosen, window, cx);
+        self.choose_base(chosen, cx);
+    }
+
+    /// 選んでいるテンプレートの名前。
+    pub fn created_from(&self) -> Option<&str> {
+        let dialog = self.create.as_ref()?;
+        Some(&dialog.packages.get(dialog.chosen?)?.manifest.name)
     }
 }

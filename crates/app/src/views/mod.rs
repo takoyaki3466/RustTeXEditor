@@ -20,10 +20,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    AnimationExt as _, AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable,
-    FontWeight, KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, Role, ScrollHandle,
-    SharedString, Subscription, TitlebarOptions, Window, WindowBounds, WindowControlArea,
-    WindowOptions, actions, div, point, prelude::*, px, size,
+    AnimationExt as _, AnyElement, App, Bounds, Context, Div, Entity, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, KeyBinding, MouseButton, MouseDownEvent, Pixels, Point, Role,
+    ScrollHandle, SharedString, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowControlArea, WindowOptions, actions, div, point, prelude::*, px, size,
 };
 use te_core::diagnostics::Diagnostic;
 use te_core::rules::Severity;
@@ -36,7 +36,7 @@ pub use templates::Detail;
 
 use popup::{Body, Popup};
 
-use crate::editor::{Editor, PastedUrl};
+use crate::editor::{Editor, PastedImages, PastedUrl};
 use crate::glass::surface;
 use crate::input::{self, TextInput};
 use crate::model::{Event, Model};
@@ -73,6 +73,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ZoomReset, None),
         KeyBinding::new("escape", Cancel, None),
+        KeyBinding::new("enter", input::Enter, Some(create::CONTEXT)),
     ]);
 }
 
@@ -161,7 +162,7 @@ pub struct Root {
     sliding: bool,
     /// 次に描くとき、入力をここへ移す。前の入力欄が消えても、キー操作が届くように。
     refocus: Option<FocusHandle>,
-    _model: [Subscription; 4],
+    _model: [Subscription; 5],
 }
 
 impl Root {
@@ -192,6 +193,10 @@ impl Root {
                 cx.notify();
             }
         });
+        let images =
+            cx.subscribe_in(&editor, window, |this, _, PastedImages(paths), window, cx| {
+                this.add_images(paths, window, cx);
+            });
         let changes = cx.observe_in(&model, window, |this, model, window, cx| {
             // 貼り付けた文字が変わったら、もう勧めない。
             let model = model.read(cx);
@@ -287,7 +292,7 @@ impl Root {
             pasted: None,
             sliding: false,
             refocus: None,
-            _model: [changes, events, typed, pasted],
+            _model: [changes, events, typed, pasted, images],
         }
     }
 
@@ -1213,12 +1218,25 @@ impl Render for Root {
                         .flex()
                         .flex_col()
                         .gap(px(12.))
-                        .child(div().flex_1().min_h_0().child(self.editor.clone()).on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                                this.source_menu(event.position, cx);
-                            }),
-                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .child(self.editor.clone())
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                        this.source_menu(event.position, cx);
+                                    }),
+                                )
+                                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                                    let at = window.mouse_position();
+                                    this.editor.update(cx, |editor, cx| {
+                                        editor.go_to_point(at, window, cx)
+                                    });
+                                    this.add_images(paths.paths(), window, cx);
+                                })),
+                        )
                         .children(self.bar(cx)),
                 )
                 .child(div().flex_1().min_w_0().h_full().child(self.right(cx)))
@@ -1287,6 +1305,9 @@ impl Render for Root {
                     this.go_back(cx);
                 }
                 cx.notify();
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.add_images(paths.paths(), window, cx);
             }))
             .relative()
             .size_full()

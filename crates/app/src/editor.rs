@@ -2,17 +2,19 @@
 //! 見えている行だけを組む。
 
 use std::ops::Range;
+use std::path::PathBuf;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox,
-    HitboxBehavior, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString, Style, Subscription,
-    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, font, point, prelude::*,
-    px, relative, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, Hitbox, HitboxBehavior, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, ShapedLine, SharedString, Style,
+    Subscription, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, font, point,
+    prelude::*, px, relative, size,
 };
 use te_core::document::{Document, Edit};
 use te_core::lexer::Kind;
+use te_core::project::is_image;
 use te_core::rules::Severity;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -190,6 +192,11 @@ struct Rows {
 pub struct PastedUrl(pub Range<usize>);
 
 impl EventEmitter<PastedUrl> for Editor {}
+
+/// 貼り付けられた画像のファイル。
+pub struct PastedImages(pub Vec<PathBuf>);
+
+impl EventEmitter<PastedImages> for Editor {}
 
 pub struct Editor {
     model: Entity<Model>,
@@ -541,7 +548,24 @@ impl Editor {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        let Some(item) = cx.read_from_clipboard() else { return };
+        let mut images = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(paths) => {
+                    images.extend(paths.paths().iter().filter(|path| is_image(path)).cloned());
+                }
+                ClipboardEntry::String(_) => {
+                    images.clear();
+                    break;
+                }
+                ClipboardEntry::Image(_) => {}
+            }
+        }
+        if !images.is_empty() {
+            return cx.emit(PastedImages(images));
+        }
+        if let Some(text) = item.text() {
             let start = self.selection.start;
             self.insert(&text, false, window, cx);
             if let Some(url) = te_core::url::only_url(&text) {
@@ -559,6 +583,17 @@ impl Editor {
     }
 
     // ---- マウス ----
+
+    /// 落とされた所へカーソルを移す。
+    pub fn go_to_point(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = self.at_point(position, cx);
+        self.go(at, false, window, cx);
+    }
 
     fn at_point(&self, position: Point<Pixels>, cx: &App) -> usize {
         let (Some(layout), Some(document)) = (&self.layout, self.document(cx)) else { return 0 };

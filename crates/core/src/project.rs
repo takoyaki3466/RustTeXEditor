@@ -367,6 +367,16 @@ impl Project {
         found
     }
 
+    /// ソースに書く名前。TeX は、最初に読むファイルのあるフォルダから探す。
+    pub fn written(&self, path: &str) -> String {
+        relative(self.base(), path)
+    }
+
+    /// 最初に読むファイルの隣にある、`name` のフォルダ。
+    pub fn beside_root(&self, name: &str) -> String {
+        join(self.base(), name).unwrap_or_else(|| name.to_owned())
+    }
+
     /// ソースに書かれた名前から、プロジェクト内のファイルを探す。
     fn resolve(&self, written: &str, extensions: &[&str]) -> Option<String> {
         let mut folders = vec![self.base().to_owned()];
@@ -733,6 +743,12 @@ fn kind_of(extension: &str) -> AssetKind {
         | "go" | "rb" | "m" | "r" | "sh" | "txt" | "v" | "vhd" => AssetKind::Code,
         _ => AssetKind::Other,
     }
+}
+
+/// 図に使えるファイルか。
+pub fn is_image(path: &Path) -> bool {
+    let extension = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase());
+    kind_of(extension.as_deref().unwrap_or("")) == AssetKind::Image
 }
 
 pub fn slashes(path: &Path) -> String {

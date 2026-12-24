@@ -32,8 +32,6 @@ pub struct Settings {
     pub window: Option<(f32, f32, f32, f32)>,
     /// 最後に開いた文書と、その中のファイル・位置。
     pub last: Option<Last>,
-    /// 最後に新しい文書を作った場所。
-    pub place: Option<PathBuf>,
     /// 右側に出していた画面と、検索で選んでいた種類。
     pub view: String,
     pub kind: usize,
@@ -59,7 +57,6 @@ impl Default for Settings {
             convert_typed: false,
             window: None,
             last: None,
-            place: None,
             view: String::new(),
             kind: 0,
         }

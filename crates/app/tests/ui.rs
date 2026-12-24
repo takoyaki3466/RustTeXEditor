@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use gpui::{AnyWindowHandle, AppContext, AsyncApp, ClipboardItem, Entity, Keystroke, WindowHandle};
+use gpui::{
+    AnyWindowHandle, AppContext, AsyncApp, ClipboardItem, Entity, FileDropEvent, Keystroke,
+    PlatformInput, WindowHandle,
+};
 use te_core::document::Edit;
 use te_core::engine::Toolchain;
 use te_core::table::Change;
@@ -59,6 +62,23 @@ impl Driver {
         let window: AnyWindowHandle = self.root.into();
         let stroke = Keystroke::parse(key).unwrap();
         window.update(cx, |_, window, cx| window.dispatch_keystroke(stroke, cx)).unwrap();
+    }
+
+    /// エクスプローラーから、窓の `x` の所へファイルを落とす。
+    async fn drop_files(&self, files: Vec<PathBuf>, x: f32, cx: &mut AsyncApp) {
+        let position = gpui::point(gpui::px(x), gpui::px(220.));
+        let paths = gpui::ExternalPaths(files.into());
+        for event in [
+            FileDropEvent::Entered { position, paths },
+            FileDropEvent::Pending { position },
+            FileDropEvent::Submit { position },
+        ] {
+            let window: AnyWindowHandle = self.root.into();
+            let event = PlatformInput::FileDrop(event);
+            window.update(cx, |_, window, cx| window.dispatch_event(event, cx)).unwrap();
+            pause(cx, 100).await;
+        }
+        pause(cx, 300).await;
     }
 
     fn screen(&self, cx: &mut AsyncApp) -> &'static str {
@@ -313,6 +333,29 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     driver.accept(cx);
     assert!(driver.text("report.tex", cx).contains("\\url{https://example.com/a_b?x=1}使用"));
 
+    // エクスプローラーでコピーした画像を貼り付けると、写して「図を入れる」に出す。
+    let picture = folder.join("コピーした画像.png");
+    std::fs::copy(fixture().join("figures/other.png"), &picture).unwrap();
+    driver.go("使用した器具を", cx);
+    pause(cx, 60).await;
+    let before = driver.text("report.tex", cx);
+    let kept = cx.update(|cx| cx.read_from_clipboard());
+    let mut command = Command::new("powershell");
+    command.args(["-NoProfile", "-Command", "Set-Clipboard -LiteralPath $env:TE_PICTURE"]);
+    command.env("TE_PICTURE", &picture);
+    let status = cx.background_spawn(async move { command.status() }).await;
+    assert!(status.is_ok_and(|status| status.success()), "ファイルをコピーできない");
+    driver.key("ctrl-v", cx);
+    if let Some(kept) = kept {
+        cx.update(|cx| cx.write_to_clipboard(kept));
+    }
+    pause(cx, 100).await;
+    assert_eq!(driver.screen(cx), "form");
+    assert!(folder.join("文書/figures/コピーした画像.png").is_file(), "貼り付けた画像を写さない");
+    assert_eq!(driver.text("report.tex", cx), before, "場所の文字を書き込んだ");
+    driver.key("escape", cx);
+    pause(cx, 100).await;
+
     // 句読点。
     driver.form(Task::Punctuation, &[("style", "，．")], "18-punctuation", cx).await;
     driver.accept(cx);
@@ -397,12 +440,12 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     // 保存すると、変わっていないファイルはそのまま残る。
     assert!(driver.model(cx, |model, cx| model.save(cx)));
     let made = folder.join("作った文書");
-    let place = folder.to_owned();
+    let place = made.clone();
+    std::fs::create_dir(&made).unwrap();
     driver.with(cx, |root, window, cx| {
         root.show_create(None, window, cx);
-        root.base_create(Some("配布"), window, cx);
-        root.create_in(place, window, cx);
-        root.name_create("作った文書", window, cx);
+        root.base_create(Some("配布"), cx);
+        root.create_in(place, cx);
         root.run_create(cx);
         assert_eq!(root.create_message(), None);
     });
@@ -452,40 +495,30 @@ async fn new(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
     driver.key("ctrl-n", cx);
     assert!(driver.with(cx, |root, _, _| root.is_creating()));
 
-    // 作れない名前と、中身のあるフォルダでは、何も書かない。
-    let (here, gone) = (place.clone(), folder.join("ない場所"));
-    driver.with(cx, |root, window, cx| root.create_in(here, window, cx));
-    assert_eq!(driver.with(cx, |root, _, cx| root.create_name(cx)), Some("新しい文書".into()));
+    // 場所を選ぶまでは作らず、同じ名前のファイルがあれば何も書かない。
     driver.shot("31-new", cx).await;
-    pause(cx, 60).await;
-    // 初めの名前は、打てば置き換わる。
-    driver.key("x", cx);
-    assert_eq!(driver.with(cx, |root, _, cx| root.create_name(cx)), Some("x".into()));
-    for (name, message) in [
-        ("", "名前を入れてください"),
-        ("a/b", "この名前は使えません"),
-        ("使用中", "同じ名前のフォルダがあります"),
+    driver.key("enter", cx);
+    let message =
+        |cx: &mut AsyncApp| driver.with(cx, |root, _, _| root.create_message().map(str::to_owned));
+    assert_eq!(message(cx).as_deref(), Some("場所を選んでください"));
+    for (at, expected) in [
+        (folder.join("ない場所"), "この場所は見つかりません"),
+        (place.join("使用中"), "このフォルダには、すでに「main.tex」があります"),
     ] {
-        driver.with(cx, |root, window, cx| root.name_create(name, window, cx));
-        driver.with(cx, |root, _, cx| {
-            root.run_create(cx);
-            assert_eq!(root.create_message(), Some(message));
-        });
+        driver.with(cx, |root, _, cx| root.create_in(at, cx));
+        pause(cx, 60).await;
+        driver.key("enter", cx);
+        assert_eq!(message(cx).as_deref(), Some(expected));
     }
     driver.shot("32-taken", cx).await;
     let kept = std::fs::read(place.join("使用中/main.tex")).unwrap();
     assert_eq!(kept, "利用者のファイル".as_bytes());
-    assert_eq!(std::fs::read_dir(&place).unwrap().count(), 1);
-    let here = place.clone();
-    driver.with(cx, |root, window, cx| {
-        root.name_create("レポート", window, cx);
-        root.create_in(gone, window, cx);
-        root.run_create(cx);
-        assert_eq!(root.create_message(), Some("この場所は見つかりません"));
-        root.create_in(here, window, cx);
-        // 自分で書いた名前は、場所を変えても残る。
-        assert_eq!(root.create_name(cx), Some("レポート".into()));
-    });
+    assert_eq!(std::fs::read_dir(place.join("使用中")).unwrap().count(), 1);
+    let report = place.join("レポート");
+    std::fs::create_dir(&report).unwrap();
+    std::fs::write(report.join("データ.csv"), "1").unwrap();
+    let at = report.clone();
+    driver.with(cx, |root, _, cx| root.create_in(at, cx));
     pause(cx, 60).await;
 
     // 空の文書を作り、そのまま書き始める。
@@ -515,6 +548,8 @@ async fn new(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
     let mut expected = te_core::create::BLANK.to_owned();
     expected.insert(te_core::create::BLANK_START, 'a');
     assert_eq!(text, expected, "書き始める所が違う");
+    assert!(report.join("main.tex").is_file(), "選んだフォルダに直接置いていない");
+    assert_eq!(std::fs::read_to_string(report.join("データ.csv")).unwrap(), "1");
     if tex {
         assert_eq!(driver.model(cx, |model, _| model.engine()), Some("lualatex".into()));
         driver.build(cx).await;
@@ -532,13 +567,15 @@ async fn new(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
     driver.with(cx, |root, _, cx| root.approve(cx));
     driver.key("b", cx);
     let unsaved = driver.text("main.tex", cx);
+    let target = place.join("配布");
+    std::fs::create_dir(&target).unwrap();
     driver.with(cx, |root, window, cx| {
         root.run_menu("新しい文書", window, cx);
-        // 前に作った場所を覚えていて、使われている名前には番号が付く。
-        assert_eq!(root.create_name(cx), Some("新しい文書".into()));
+        assert!(root.is_creating() && root.created_from().is_none());
         root.close_create(cx);
         root.create_from_detail(window, cx);
-        assert_eq!(root.create_name(cx), Some("配布".into()));
+        assert_eq!(root.created_from(), Some("配布"));
+        root.create_in(target, cx);
     });
     driver.shot("34-template", cx).await;
 
@@ -554,7 +591,7 @@ async fn new(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
         root.run_create(cx);
         assert_eq!(root.create_message(), Some("「main.tex」を保存できません"));
     });
-    assert!(!place.join("配布").exists());
+    assert_eq!(std::fs::read_dir(place.join("配布")).unwrap().count(), 0);
     lock(false);
     driver.with(cx, |root, _, cx| {
         root.run_create(cx);
@@ -572,11 +609,76 @@ async fn new(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
         assert_eq!(copied, std::fs::read(fixture().join(file)).unwrap(), "原本と違う：{file}");
     }
     assert!(driver.model(cx, |model, _| model.package.is_some()), "テンプレートが付いていない");
+
+    // 外から加えた画像は、figures に入る。
+    let picture = folder.join("外の画像.png");
+    std::fs::copy(fixture().join("figures/other.png"), &picture).unwrap();
     driver.with(cx, |root, window, cx| {
-        root.show_create(None, window, cx);
-        root.base_create(Some("配布"), window, cx);
-        assert_eq!(root.create_name(cx), Some("配布 2".into()));
+        root.show_form(Task::Figure, window, cx);
+        root.add_file(&picture, cx);
     });
+    assert!(place.join("配布/figures/外の画像.png").is_file(), "figures に入らない");
+    driver.key("escape", cx);
+    pause(cx, 400).await;
+
+    // 窓の外から落とすと、写して、落とした所に入れる画面が開く。
+    let dropped = folder.join("落とした画像.png");
+    std::fs::write(&dropped, [&std::fs::read(&picture).unwrap()[..], b"x"].concat()).unwrap();
+    driver.model(cx, |model, cx| model.show("report.tex", Some(0..0), cx));
+    pause(cx, 300).await;
+    driver.drop_files(vec![dropped.clone()], 300., cx).await;
+    assert_eq!(driver.screen(cx), "form");
+    assert!(place.join("配布/figures/落とした画像.png").is_file(), "落とした画像を写さない");
+    assert!(driver.model(cx, |model, _| model.cursor) > 0, "落とした所へ移らない");
+    driver.shot("35-dropped", cx).await;
+    // 開いている画面の上に落としても、画面は増えない。
+    driver.drop_files(vec![picture.clone()], 1100., cx).await;
+    assert_eq!(driver.with(cx, |root, _, _| root.screens().len()), 1);
+    driver.with(cx, |root, _, cx| {
+        root.submit(cx);
+        assert_eq!(root.screen(), "changes", "{:?}", root.message());
+    });
+    driver.accept(cx);
+    let text = driver.text("report.tex", cx);
+    assert!(text.contains("{figures/外の画像.png}"), "{text}");
+    // 画像でないものは、何も変えずに知らせる。
+    driver.drop_files(vec![folder.join("文書/main.tex")], 300., cx).await;
+    let notice = driver.model(cx, |model, _| model.notice.clone());
+    assert_eq!(notice.as_deref(), Some("ここに入れられるのは画像だけです"));
+    assert_eq!(driver.text("report.tex", cx), text);
+
+    // 最初に読むファイルが下のフォルダにあれば、画像も PDF もその隣に置く。
+    let inner = folder.join("入れ子");
+    std::fs::create_dir_all(inner.join("tex")).unwrap();
+    let body = te_core::create::BLANK.replace("\n\n\n\n", "\n\n本文\n\n");
+    std::fs::write(inner.join("tex/r.tex"), body).unwrap();
+    driver.model(cx, |model, cx| {
+        assert!(model.save(cx));
+        model.open(&inner, cx);
+        let text = model.project.as_ref().unwrap().document("tex/r.tex").unwrap().text();
+        let at = text.find("本文").unwrap();
+        model.show("tex/r.tex", Some(at..at), cx);
+    });
+    pause(cx, 300).await;
+    driver.with(cx, |root, window, cx| {
+        root.show_form(Task::Figure, window, cx);
+        root.add_file(&picture, cx);
+        root.submit(cx);
+        assert_eq!(root.screen(), "changes", "{:?}", root.message());
+    });
+    driver.accept(cx);
+    assert!(inner.join("tex/figures/外の画像.png").is_file(), "tex の隣に写さない");
+    let text = driver.text("tex/r.tex", cx);
+    assert!(text.contains("{figures/外の画像.png}"), "{text}");
+    if tex {
+        driver.build(cx).await;
+        assert!(
+            driver
+                .model(cx, |model, _| model.problems())
+                .iter()
+                .all(|p| { p.severity != te_core::rules::Severity::Error })
+        );
+    }
 }
 
 /// 新しい版への引き継ぎと、共通の決まりの取り出し・継承。

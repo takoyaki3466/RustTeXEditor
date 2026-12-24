@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{Context, Div, Entity, PathPromptOptions, Window, div, prelude::*, px};
 use te_core::bibliography::{self, Kind};
@@ -15,6 +15,7 @@ use te_core::insert::{self, Shape};
 use te_core::outline::{self, Formula};
 use te_core::pages::{self, Listing, LongTable, Paging, Repeat};
 use te_core::project::AssetKind;
+use te_core::project::is_image;
 use te_core::rules::{Action, CodeBackend, Placement, Punctuation};
 use te_core::url::{self, Mode};
 
@@ -838,12 +839,50 @@ impl Root {
         .detach();
     }
 
+    /// 落とすか貼り付けた画像を、文書に写して「図を入れる」に出す。
+    pub(super) fn add_images(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let images: Vec<_> = paths.iter().filter(|path| is_image(path)).collect();
+        let refused = if self.model.read(cx).project.is_none() {
+            Some("画像を入れる文書を開いてください")
+        } else if images.is_empty() {
+            Some("ここに入れられるのは画像だけです")
+        } else {
+            None
+        };
+        if let Some(message) = refused {
+            return self.model.update(cx, |model, cx| model.say(message, cx));
+        }
+        let is_figure =
+            |popup: &Popup| matches!(&popup.body, Body::Form(form) if form.task == Task::Figure);
+        // 開いている「図を入れる」があれば、入力した内容を残して画像だけを足す。
+        match self.popups.iter_mut().find(|popup| is_figure(popup)) {
+            Some(popup) => {
+                // 差分を出していれば、入力に戻す。
+                popup.proposal = None;
+                popup.folded = false;
+                self.active = Some(popup.id);
+            }
+            None => self.new_form(Task::Figure, window, cx),
+        }
+        if self.active().is_some_and(is_figure) {
+            // 最後に加えたものが選ばれるので、先頭の画像を最後にする。
+            for path in images.into_iter().rev() {
+                self.add_file(path, cx);
+            }
+        }
+    }
+
     pub fn add_file(&mut self, path: &Path, cx: &mut Context<Self>) {
         let Some(form) = self.form() else { return };
-        let name = if form.task == Task::Figure { "figure" } else { "code" };
+        let name = if form.task == Task::Figure { "figures" } else { "code" };
         let added = self.model.update(cx, |model, cx| {
             let project = model.project.as_mut()?;
-            let result = bring(&project.folder, path, name);
+            let result = bring(&project.folder, path, &project.beside_root(name));
             match result {
                 Ok(added) => {
                     let _ = project.scan();
@@ -926,8 +965,15 @@ impl Root {
                 let (option, package) = known.get(&method).cloned().unwrap_or_default();
                 packages.push("graphicx".into());
                 packages.extend(package);
-                let mut body = figure::insert(&file, &caption, &label, above, &option, newline)
-                    .replace("width=0.8\\linewidth", &format!("width={}\\linewidth", width / 100.));
+                let mut body = figure::insert(
+                    &project.written(&file),
+                    &caption,
+                    &label,
+                    above,
+                    &option,
+                    newline,
+                )
+                .replace("width=0.8\\linewidth", &format!("width={}\\linewidth", width / 100.));
                 if method == Placement::Barrier {
                     body += &format!("\\FloatBarrier{newline}");
                 }
@@ -1007,7 +1053,7 @@ impl Root {
                 let styled = backend == CodeBackend::Listings && form.choice("style") == 1;
                 let style = if styled { code::style_name(language) } else { String::new() };
                 let body = if outside && form.choice("copy") == 0 {
-                    code::external(backend, &path, language, &lines, &style)
+                    code::external(backend, &project.written(&path), language, &lines, &style)
                 } else {
                     code::copied(backend, &path, language, &lines, &source, newline)?
                 };

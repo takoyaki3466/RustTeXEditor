@@ -48,7 +48,16 @@ pub fn file_name(text: &str) -> Result<String, &'static str> {
     if name.is_empty() {
         return Err("ファイル名を入れてください");
     }
-    if !crate::create::is_usable(name) {
+    let bad = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
+    if name.contains(bad) || name.ends_with('.') || name.starts_with('.') || name.len() > 200 {
+        return Err("このファイル名は使えません");
+    }
+    let first = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    let device = |prefix: &str| {
+        first.strip_prefix(prefix).is_some_and(|n| n.len() == 1 && n != "0" && n.is_ascii())
+            && first.ends_with(|c: char| c.is_ascii_digit())
+    };
+    if ["CON", "PRN", "AUX", "NUL"].contains(&&*first) || device("COM") || device("LPT") {
         return Err("このファイル名は使えません");
     }
     Ok(name.to_owned())

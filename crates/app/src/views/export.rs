@@ -10,7 +10,7 @@ use te_core::output::{self, Settings};
 use te_core::rules::Severity;
 
 use super::{EDGE, Root};
-use crate::build::{Export, target};
+use crate::build::{Export, beside, target};
 use crate::input::{Changed, TextInput};
 use crate::theme::Theme;
 use crate::widgets::{button, glyph, icon, icon_button, input_box, link, motion, source, switch};
@@ -136,7 +136,8 @@ impl Root {
                 let Some(project) = &model.project else { return };
                 // 文書を移しても使えるように、初期値のままなら書かない。
                 let mut chosen = dialog.settings.clone();
-                chosen.folder = (dialog.folder != project.folder).then(|| dialog.folder.clone());
+                let usual = beside(&project.folder, project.root());
+                chosen.folder = (dialog.folder != usual).then(|| dialog.folder.clone());
                 chosen.name = None;
                 if target(&chosen, &project.folder, project.root()).1 != name {
                     chosen.name = Some(name);

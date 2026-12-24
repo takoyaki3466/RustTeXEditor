@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnimationExt as _, AnyElement, App, Context, Div, FocusHandle, Focusable, FontWeight, Pixels,
-    Role, Size, Window, div, point, prelude::*, px,
+    AnimationExt as _, AnyElement, App, Context, Div, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, Pixels, Role, Size, Window, div, point, prelude::*, px,
 };
 use te_core::diagnostics::Diagnostic;
 
@@ -77,7 +77,7 @@ pub(super) struct Popup {
     pub(super) message: Option<String>,
     /// 断ったときの操作と、そのときの本文とカーソル。動いたら `message` を見直す。
     pub(super) refused: Option<(Source, Stamp)>,
-    folded: bool,
+    pub(super) folded: bool,
     wide: bool,
     /// 図解を再生した回数。
     pub(super) plays: usize,
@@ -548,6 +548,9 @@ impl Root {
                         ids.iter().copied().zip(all.iter().map(|bounds| bounds.size)).collect();
                 })
                 .id("popups")
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                    this.add_images(paths.paths(), window, cx);
+                }))
                 .absolute()
                 .right_0()
                 .top(px(HEADER))
