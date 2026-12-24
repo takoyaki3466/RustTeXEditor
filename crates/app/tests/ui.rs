@@ -543,11 +543,13 @@ async fn pdf(driver: &Driver, folder: &Path, part: &str, cx: &mut AsyncApp) {
     driver.model(cx, |model, cx| model.open(&root, cx));
     driver.key("escape", cx);
     driver.build(cx).await;
-    if part == "live" {
-        live(driver, folder, cx).await;
-    } else {
-        export(driver, folder, cx).await;
-        mistakes(driver, cx).await;
+    match part {
+        "live" => live(driver, folder, cx).await,
+        "export" => export(driver, folder, cx).await,
+        _ => {
+            mistakes(driver, cx).await;
+            pages(driver, cx).await;
+        }
     }
 }
 
@@ -684,6 +686,36 @@ async fn mistakes(driver: &Driver, cx: &mut AsyncApp) {
     });
 }
 
+/// 表とコードを、ページをまたげる形に変えて組む。
+async fn pages(driver: &Driver, cx: &mut AsyncApp) {
+    let fresh =
+        |cx: &mut AsyncApp| driver.model(cx, |model, _| !model.is_building() && !model.is_stale());
+    until("元の本文で組み終わる", 60, cx, |cx| fresh(cx)).await;
+    let before = driver.text("report.tex", cx);
+    driver.go("\\lstinputlisting", cx);
+    let fields = [("mode", "行で分ける"), ("ranges", "1-4, 5-10")];
+    driver.form(Task::PageCode, &fields, "21a-code", cx).await;
+    driver.accept(cx);
+    driver.go("方法 & 枚数", cx);
+    driver.form(Task::LongTable, &[("repeat", "（続き）")], "21b-table", cx).await;
+    driver.shot("21c-changes", cx).await;
+    driver.accept(cx);
+    let text = driver.text("report.tex", cx);
+    assert!(text.contains("firstline=5,lastline=10,firstnumber=5"), "{text}");
+    assert!(text.contains("\\begin{longtable}{lrr}"), "{text}");
+    assert!(driver.text("main.tex", cx).contains("\\usepackage{longtable}"));
+    until("分けた本文で組み終わる", 60, cx, |cx| fresh(cx)).await;
+    let failed = driver.model(cx, |model, _| {
+        model.problems().into_iter().find(|problem| problem.rule == "tex-error")
+    });
+    assert_eq!(failed, None);
+    driver.model(cx, |model, cx| {
+        model.undo(false, cx);
+        model.undo(false, cx);
+    });
+    assert_eq!(driver.text("report.tex", cx), before);
+}
+
 /// 長い文書で、1字を入れてから描き終わるまでと、調べ直しの時間を測る（`TE_MEASURE`）。
 async fn measure(driver: &Driver, folder: &Path, cx: &mut AsyncApp) {
     let report = std::fs::read_to_string(fixture().join("report.tex")).unwrap();
@@ -750,7 +782,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// 同時に進められる部分。それぞれ別の窓と、別のフォルダで動く。
-const PARTS: [&str; 3] = ["main", "live", "export"];
+const PARTS: [&str; 4] = ["main", "live", "export", "fix"];
 
 fn main() {
     let part = std::env::var("TE_PART").unwrap_or_default();

@@ -623,11 +623,19 @@ impl Root {
         if code {
             found.push(("コードの見た目", Target::Form(Task::EditCode)));
         }
+        if let Some(document) = model.project.as_ref().and_then(|p| p.document(&model.current))
+            && te_core::pages::listing_at(document.text(), &index, at).is_some()
+        {
+            found.push(("コードのページ分け", Target::Form(Task::PageCode)));
+        }
         if self.copied_at(cx).is_some() {
             found.push(("コードを写し直す", Target::Refresh));
         }
         if grid::table_at(&index, at).is_some() {
             found.push(("表を編集", Target::Table));
+            if index.ancestor(index.environment_at(at), |name| name == "table").is_some() {
+                found.push(("ページをまたぐ表にする", Target::Form(Task::LongTable)));
+            }
         } else if self.float_at(&index, at, cx).is_some() {
             found.push(("図を編集", Target::Form(Task::EditFloat)));
         }

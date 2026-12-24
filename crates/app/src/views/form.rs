@@ -13,6 +13,7 @@ use te_core::fixes;
 use te_core::index::Index;
 use te_core::insert::{self, Shape};
 use te_core::outline::{self, Formula};
+use te_core::pages::{self, Listing, LongTable, Paging, Repeat};
 use te_core::project::AssetKind;
 use te_core::rules::{Action, CodeBackend, Placement, Punctuation};
 use te_core::url::{self, Mode};
@@ -53,6 +54,10 @@ pub enum Task {
     EditHeading,
     EditFloat,
     EditCode,
+    /// 表を、ページをまたげる形に変える。
+    LongTable,
+    /// コードの、ページのまたぎ方。
+    PageCode,
     /// 文献の一覧を出す。
     Cite,
     AddWork,
@@ -140,6 +145,8 @@ impl Form {
             (Task::AddWork, key) if key != "mode" && key != "key" => {
                 Kind::ALL[mode.min(3)].0.fields().contains(&key)
             }
+            (Task::PageCode, "closed") => mode == 0,
+            (Task::PageCode, "ranges") => mode == 2,
             (Task::Formula, "label") => mode >= 2,
             (Task::Code | Task::EditCode, "look" | "numbers" | "frame" | "size") => {
                 self.choice("style") == 1
@@ -281,6 +288,36 @@ impl Root {
                 title = "コードの見た目".to_owned();
                 fields.push(choice("style", "見た目", &["文書のまま", "言語ごとに決める"], 1));
                 style_fields(&mut fields, &Style::default());
+            }
+            Task::LongTable => {
+                let Some(float) = index.ancestor(index.environment_at(cursor), |n| n == "table")
+                else {
+                    return;
+                };
+                target = Some(index.environments[float].span.clone());
+                title = "ページをまたぐ表にする".to_owned();
+                fields.push(Self::field("heads", "見出しの行", "1", "", window, cx));
+                fields.push(choice("repeat", "次のページの題", &["なし", "同じ題", "（続き）"], 0));
+                fields.push(toggle("rule", "切れ目にも罫線", true));
+            }
+            Task::PageCode => {
+                let Some(listing) = pages::listing_at(&text, &index, cursor) else { return };
+                let last = last_line(model, &listing);
+                let parts = last.map_or(String::new(), |last| {
+                    let mut parts = Vec::new();
+                    let mut from = listing.first;
+                    while from <= last {
+                        let to = (from + 39).min(last);
+                        parts.push(format!("{from}-{to}"));
+                        from = to + 1;
+                    }
+                    parts.join(", ")
+                });
+                target = Some(listing.span);
+                title = "コードのページ分け".to_owned();
+                fields.push(choice("mode", "分け方", &["続ける", "まとめる", "行で分ける"], 0));
+                fields.push(toggle("closed", "切れ目でも枠を閉じる", false));
+                fields.push(Self::field("ranges", "行の範囲", &parts, "1-40, 41-80", window, cx));
             }
             Task::Url => {
                 title = "URLを入れる".to_owned();
@@ -1047,6 +1084,57 @@ impl Root {
                     });
                 }
             }
+            Task::LongTable => {
+                let inner = index.environments.iter().position(|environment| {
+                    environment.name != "center"
+                        && environment.parent.is_some_and(|parent| {
+                            index.environments[parent].span.start == target.start
+                        })
+                });
+                let inner = inner.ok_or("この中に表がありません")?;
+                let root = project
+                    .root()
+                    .and_then(|root| Some((project.document(root)?.text(), project.index(root)?)));
+                if root.is_some_and(|(text, index)| pages::two_columns(text, &index)) {
+                    return Err("二段組の文書では、ページをまたぐ表にできません".into());
+                }
+                let heads = form.text("heads", cx);
+                let options = LongTable {
+                    heads: heads.parse().map_err(|_| "見出しの行は、数で入れてください")?,
+                    repeat: [Repeat::None, Repeat::Same, Repeat::Continued]
+                        [form.choice("repeat").min(2)],
+                    rule: form.choice("rule") == 1,
+                };
+                let syntax = project.syntax();
+                let made = pages::long_table(text, &index, syntax, inner, options, newline)?;
+                edits.push(made.edit);
+                packages.extend(made.packages.into_iter().map(str::to_owned));
+            }
+            Task::PageCode => {
+                let listing = pages::listing_at(text, &index, target.start);
+                let listing = listing.ok_or("コードがありません")?;
+                let last = last_line(model, &listing).ok_or("コードのファイルを読めません")?;
+                let paging = match form.choice("mode") {
+                    0 => Paging::Continue { closed: form.choice("closed") == 1 },
+                    1 => Paging::Together,
+                    _ => Paging::Ranges(
+                        form.text("ranges", cx)
+                            .split([',', '，', '、'])
+                            .filter(|part| !part.trim().is_empty())
+                            .map(|part| {
+                                lines_of(part.trim())?.ok_or_else(|| "行を入れてください".into())
+                            })
+                            .collect::<Result<_, String>>()?,
+                    ),
+                };
+                if form.choice("mode") == 0 && page_break(model) == Some(false) {
+                    return Err("このテンプレートでは、コードをページの途中で切れません".into());
+                }
+                let syntax = project.syntax();
+                let made = pages::paginate(text, &index, syntax, &listing, last, &paging, newline)?;
+                edits.push(made.edit);
+                packages.extend(made.packages.into_iter().map(str::to_owned));
+            }
             Task::Url => {
                 place(Shape::Inline)?;
                 let written = form.text("url", cx);
@@ -1375,6 +1463,37 @@ fn style_fields(fields: &mut Vec<Field>, style: &Style) {
 }
 
 /// テンプレートが決めたコードの載せ方。
+/// コードをページの途中で切ってよいか。テンプレートに書かれていなければ `None`。
+fn page_break(model: &crate::model::Model) -> Option<bool> {
+    model.profile.active(&model.facts).find_map(|rule| match &rule.action {
+        Action::Code { page_break, .. } => *page_break,
+        _ => None,
+    })
+}
+
+/// 載せているコードの最後の行。
+fn last_line(model: &crate::model::Model, listing: &Listing) -> Option<usize> {
+    if listing.last.is_some() {
+        return listing.last;
+    }
+    let project = model.project.as_ref()?;
+    let base = project.root().and_then(|root| root.rsplit_once('/')).map_or("", |(base, _)| base);
+    let path = project.folder.join(base).join(listing.path.as_ref()?);
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).lines().count()).filter(|count| *count > 0)
+}
+
+/// 切ってよいかがわからないときに、確認の画面に添える文。
+pub(super) fn page_risk(form: &Form, model: &crate::model::Model) -> String {
+    match form.task {
+        Task::PageCode if form.choice("mode") == 0 && page_break(model).is_none() => {
+            "ページをまたいでよいかは、テンプレートに決まりがありません。確認が必要です".into()
+        }
+        Task::LongTable => "表の位置は、書いた場所に決まります".into(),
+        _ => String::new(),
+    }
+}
+
 fn code_rule(
     profile: &te_core::rules::Profile,
     facts: &te_core::rules::Facts,

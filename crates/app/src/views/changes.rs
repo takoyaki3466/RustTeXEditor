@@ -9,7 +9,7 @@ use te_core::index::is_tabular;
 use te_core::project::{AssetKind, HistoryEntry};
 use te_core::rules::Severity;
 
-use super::form::{Edits, Task};
+use super::form::{Edits, Task, page_risk};
 use super::popup::{Body, Popup};
 use super::{PAGE, Root};
 use crate::editor::FONT;
@@ -77,7 +77,10 @@ impl Root {
         let (mut risk, mut package) = (String::new(), None);
         let (title, edits) = match &source {
             Source::Body => match &popup.body {
-                Body::Form(form) => (form.title.clone(), self.edits_of(popup, form, cx)?),
+                Body::Form(form) => {
+                    risk = page_risk(form, model);
+                    (form.title.clone(), self.edits_of(popup, form, cx)?)
+                }
                 Body::Grid(grid) => ("表を編集".into(), self.grid_edits(popup, grid, cx)?),
                 Body::Works(works) => ("引用を入れる".into(), self.cite_edits(works, cx)?),
                 _ => return Err("変えるところはありません".into()),
@@ -278,6 +281,14 @@ impl Root {
         let detail =
             (raw || !compiled && problem.detail != problem.message).then(|| problem.detail.clone());
         let hint = known.map(|known| known.hint);
+        let paged = match problem.rule.as_str() {
+            "long-table" => Some(("ページをまたぐ表にする", Task::LongTable)),
+            "long-code" => Some(("コードのページ分け", Task::PageCode)),
+            _ if problem.message == te_core::diagnostics::LONG_CODE => {
+                Some(("コードのページ分け", Task::PageCode))
+            }
+            _ => None,
+        };
         let picture = diagram(problem).and_then(|kind| self.render_diagram(popup, kind, cx));
         let log = problem.log_line.filter(|_| !self.model.read(cx).log.is_empty());
         let facts = [("場所", place), ("見つけた方法", origin), ("規則", problem.rule.clone())];
@@ -297,6 +308,19 @@ impl Root {
             .children(picture)
             .children(detail.filter(|text| !text.is_empty()).map(|text| {
                 div().px(px(12.)).when(raw, |d| d.font_family(FONT)).child(source(text))
+            }))
+            .children(paged.map(|(label, task)| {
+                let at = problem.span.as_ref().map_or(0, |span| span.start);
+                let file = problem.file.clone().unwrap_or_default();
+                row("pages", label.to_owned(), String::new(), &theme).on_click(Self::act(
+                    popup,
+                    cx,
+                    move |this, window, cx| {
+                        let place = Some(at..at);
+                        this.model.update(cx, |model, cx| model.show(&file, place, cx));
+                        this.new_form(task, window, cx);
+                    },
+                ))
             }))
             .when(hint.is_some() || !fixes.is_empty(), |d| {
                 d.child(self.fix_list(popup, hint, fixes, cx))

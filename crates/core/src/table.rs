@@ -151,6 +151,25 @@ pub fn read(text: &str, index: &Index, number: usize) -> Table {
     table
 }
 
+/// 範囲の中の行を、セルの文字にする。読み取れなければ `None`。
+pub(crate) fn cells(text: &str, index: &Index, body: Span) -> Option<Vec<Vec<String>>> {
+    let mut table = Table {
+        environment: 0,
+        name: String::new(),
+        span: body.clone(),
+        body: body.clone(),
+        columns: Vec::new(),
+        rows: Vec::new(),
+        locked: None,
+        fixed_rows: None,
+        fixed_columns: None,
+    };
+    read_rows(text, index, &mut table, body);
+    let rows = table.rows.into_iter();
+    let rows = rows.map(|row| row.cells.into_iter().map(|cell| cell.text).collect()).collect();
+    table.locked.is_none().then_some(rows)
+}
+
 fn read_columns(text: &str, span: Span) -> Option<Vec<Column>> {
     let body = &text[span.clone()];
     let mut columns = Vec::new();

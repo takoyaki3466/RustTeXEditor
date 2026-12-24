@@ -157,6 +157,12 @@ fn wide_tables(check: &mut Check<'_>, path: &str) {
     let text = document.text();
     for table in crate::table::tables(text, &index) {
         let environment = &index.environments[table.environment];
+        let float = environment.parent.map(|parent| &index.environments[parent]);
+        if table.rows.len() > PAGE_LINES && float.is_some_and(|float| float.name == "table") {
+            let place = Some((path, environment.span.clone()));
+            let message = "表が、1ページに入らない可能性があります";
+            check.add("long-table", Severity::Warning, place, message).certain = false;
+        }
         let fixed = table.columns.iter().any(|column| column.align().is_none());
         // 縮める指定がすでにあれば、文字数だけではわからない。
         let from = environment
@@ -417,18 +423,12 @@ fn template(check: &mut Check<'_>, paths: &[String], profile: &Profile, facts: &
                     }
                 }
             }
-            Action::Code { page_break, .. } if !page_break => {
+            Action::Code { page_break: Some(false), .. } => {
                 for (path, span) in codes(project, paths, |_| true) {
                     let Some(document) = project.document(path) else { continue };
                     let lines = document.line_of(span.end) - document.line_of(span.start);
                     if lines > PAGE_LINES {
-                        check
-                            .rule(
-                                rule,
-                                Some((path, span)),
-                                "コードがページをまたぐ可能性があります",
-                            )
-                            .certain = false;
+                        check.rule(rule, Some((path, span)), LONG_CODE).certain = false;
                     }
                 }
             }
@@ -436,6 +436,8 @@ fn template(check: &mut Check<'_>, paths: &[String], profile: &Profile, facts: &
         }
     }
 }
+
+pub const LONG_CODE: &str = "コードがページをまたぐ可能性があります";
 
 /// 1ページに収まる、コードの行数の目安。
 const PAGE_LINES: usize = 45;
@@ -621,6 +623,13 @@ pub fn from_log(project: &Project, messages: &[Message], run: u64) -> Vec<Diagno
             Topic::MissingCharacter => {
                 ("tex-character", "フォントにない文字があり、PDF に出ていません".to_owned())
             }
+            Topic::Warning if message.text.contains("Float too large for page") => {
+                let place = file.as_deref().zip(message.lines);
+                match place.and_then(|(file, (line, _))| too_tall(project, file, line)) {
+                    Some(rule) => rule,
+                    None => ("tex-warning", "図が、1ページに入りません".to_owned()),
+                }
+            }
             // それぞれの場所で、もう伝えている。
             Topic::Warning
                 if message.text.starts_with("There were ")
@@ -671,6 +680,27 @@ pub fn from_log(project: &Project, messages: &[Message], run: u64) -> Vec<Diagno
     }
     found.sort_by_key(|d| (d.severity as u8, d.file.clone(), d.line.unwrap_or(usize::MAX)));
     found
+}
+
+/// 1ページに入らない図や表（`line` で終わる）の中身。
+fn too_tall(project: &Project, file: &str, line: usize) -> Option<(&'static str, String)> {
+    let (document, index) = (project.document(file)?, project.index(file)?);
+    let number = index.environments.iter().position(|environment| {
+        matches!(environment.name.as_str(), "table" | "figure" | "table*" | "figure*")
+            && document.line_of(environment.span.end) + 1 == line
+    })?;
+    let inner = |test: fn(&str) -> bool| {
+        index.environments.iter().any(|e| e.parent == Some(number) && test(&e.name))
+    };
+    let span = &index.environments[number].span;
+    let code = crate::pages::listings(document.text(), &index);
+    if inner(is_tabular) {
+        Some(("long-table", "表が、1ページに入りません".to_owned()))
+    } else if code.iter().any(|l| span.start <= l.span.start && l.span.end <= span.end) {
+        Some(("long-code", "コードが、1ページに入りません".to_owned()))
+    } else {
+        None
+    }
 }
 
 /// 表の中で起きたか。`Some(true)` は確か、`Some(false)` は可能性。

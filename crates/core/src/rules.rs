@@ -142,7 +142,8 @@ pub enum Action {
     Code {
         backends: Vec<CodeBackend>,
         external: bool,
-        page_break: bool,
+        /// ページの途中で切ってよいか。書かれていなければ、わからない。
+        page_break: Option<bool>,
     },
     PlaceFloat {
         method: Placement,
@@ -567,7 +568,10 @@ fn parse_action(kind: &str, reader: &mut Reader<'_>) -> Option<Action> {
                 .filter_map(|name| CodeBackend::parse(name))
                 .collect(),
             external: reader.flag("external", true),
-            page_break: reader.flag("page_break", true),
+            page_break: reader
+                .table
+                .contains_key("page_break")
+                .then(|| reader.flag("page_break", true)),
         },
         "place_float" => Action::PlaceFloat {
             method: reader.choice("method", Placement::parse, Placement::NAMES, None)?,

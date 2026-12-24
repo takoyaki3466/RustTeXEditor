@@ -15,6 +15,7 @@ pub mod lexer;
 pub mod live;
 pub mod outline;
 pub mod output;
+pub mod pages;
 pub mod project;
 pub mod punctuation;
 pub mod rules;

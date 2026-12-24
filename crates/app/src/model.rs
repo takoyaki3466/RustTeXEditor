@@ -624,7 +624,8 @@ impl Model {
             self.found
                 .iter()
                 .filter(|found| {
-                    found.rule != "overfull-table" || !(measured || self.is_measured(found))
+                    !matches!(found.rule.as_str(), "overfull-table" | "long-table")
+                        || !(measured || self.is_measured(found))
                 })
                 .chain(self.compiled.iter().filter(|d| {
                     !self.found.iter().any(|f| f.message == d.message && f.file == d.file)

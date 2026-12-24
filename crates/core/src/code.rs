@@ -168,6 +168,12 @@ pub fn external(
 
 const MARK: &str = "% コード：";
 
+/// 元のファイルと行を示す注釈。
+pub(crate) fn mark(path: &str, lines: &Lines) -> String {
+    let range = lines.as_ref().map(|l| format!(" {}-{}", l.start(), l.end())).unwrap_or_default();
+    format!("{MARK}{path}{range}")
+}
+
 /// 本文へ写す書き方。元のファイルを注釈に残し、後で写し直せるようにする。
 pub fn copied(
     backend: CodeBackend,
@@ -193,11 +199,8 @@ pub fn copied(
     if body.contains(end) {
         return Err("コードの中に環境の終わりと同じ文字があるため、写せません");
     }
-    let range = lines.as_ref().map(|l| format!(" {}-{}", l.start(), l.end())).unwrap_or_default();
-    Ok(format!(
-        "{MARK}{path}{range}{newline}{begin}{newline}{}{newline}{end}",
-        body.replace('\n', newline)
-    ))
+    let mark = mark(path, lines);
+    Ok(format!("{mark}{newline}{begin}{newline}{}{newline}{end}", body.replace('\n', newline)))
 }
 
 fn select(source: &str, lines: &Lines) -> Option<String> {
