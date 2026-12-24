@@ -2,6 +2,7 @@
 
 mod changes;
 mod compare;
+mod create;
 mod diagrams;
 mod export;
 mod form;
@@ -46,7 +47,7 @@ use crate::widgets::{button, capsule, drawing, glyph, icon, link, motion, source
 
 actions!(
     texeditor,
-    [Build, Save, Open, Find, FindInPdf, ZoomIn, ZoomOut, ZoomReset, Cancel, Export]
+    [Build, Save, Open, Find, FindInPdf, ZoomIn, ZoomOut, ZoomReset, Cancel, Export, New]
 );
 
 const NAME: &str = "RustTexEditor";
@@ -65,6 +66,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-e", Export, None),
         KeyBinding::new("ctrl-s", Save, None),
         KeyBinding::new("ctrl-o", Open, None),
+        KeyBinding::new("ctrl-n", New, None),
         KeyBinding::new("ctrl-f", Find, None),
         KeyBinding::new("ctrl-alt-j", FindInPdf, None),
         KeyBinding::new("ctrl-=", ZoomIn, None),
@@ -145,6 +147,8 @@ pub struct Root {
     menu: Option<(Point<Pixels>, Vec<MenuItem>)>,
     /// 「PDFを出力」の画面。
     export: Option<export::Dialog>,
+    /// 「新しい文書」の画面。
+    create: Option<create::Dialog>,
     query: Entity<TextInput>,
     kind: usize,
     /// 起動したときに戻す画面。
@@ -165,7 +169,10 @@ impl Root {
         let editor = cx.new(|cx| Editor::new(model.clone(), window, cx));
         let preview = cx.new(|cx| Preview::new(model.clone(), cx));
         let progress = cx.new(|cx| Progress::new(model.clone(), cx));
-        window.focus(&editor.focus_handle(cx), cx);
+        // 何も開いていなければエディタを描かないので、キー操作は窓全体で受ける。
+        let focus = cx.focus_handle();
+        let ready = model.read(cx).project.is_some();
+        window.focus(&if ready { editor.focus_handle(cx) } else { focus.clone() }, cx);
         if let Some(report) = std::env::var_os("TE_STARTUP_REPORT") {
             // 1つ目の呼び出しは描く直前なので、その次で描き終わったと見なす。
             window.on_next_frame(move |window, _| {
@@ -212,6 +219,8 @@ impl Root {
                     }
                 }
                 this.export = None;
+                this.create = None;
+                this.refocus = Some(this.editor.focus_handle(cx));
                 let undecided =
                     model.read(cx).project.as_ref().is_some_and(|p| !p.undecided.is_empty());
                 this.popups.clear();
@@ -258,7 +267,7 @@ impl Root {
             editor,
             preview,
             progress,
-            focus: cx.focus_handle(),
+            focus,
             popups: Vec::new(),
             active: None,
             closed: None,
@@ -269,6 +278,7 @@ impl Root {
             leaving: Vec::new(),
             menu: None,
             export: None,
+            create: None,
             query,
             kind: model_kind,
             view,
@@ -518,9 +528,15 @@ impl Root {
             }
         }
         items.push(MenuItem {
-            label: "ファイルを開く".into(),
+            label: "新しい文書".into(),
             checked: false,
             apart: true,
+            run: Rc::new(|this, window, cx| this.show_create(None, window, cx)),
+        });
+        items.push(MenuItem {
+            label: "ファイルを開く".into(),
+            checked: false,
+            apart: false,
             run: Rc::new(|this, _, cx| this.choose(false, cx)),
         });
         items.push(MenuItem {
@@ -1153,8 +1169,11 @@ impl Root {
             div()
                 .flex()
                 .gap(px(10.))
+                .child(button("new", "新しい文書", true, &self.theme).on_click(
+                    cx.listener(|this, _, window, cx| this.show_create(None, window, cx)),
+                ))
                 .child(
-                    button("open-file", "ファイルを開く", true, &self.theme)
+                    button("open-file", "ファイルを開く", false, &self.theme)
                         .on_click(cx.listener(|this, _, _, cx| this.choose(false, cx))),
                 )
                 .child(
@@ -1175,10 +1194,12 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.theme = Theme::current(&self.model.read(cx).settings, window.appearance());
         let theme = self.theme;
-        if let Some(focus) = self.refocus.take() {
-            window.focus(&focus, cx);
-        }
         let ready = self.model.read(cx).project.is_some();
+        if let Some(focus) = self.refocus.take() {
+            // 描いていないエディタに移すと、キー操作が届かなくなる。
+            let hidden = !ready && focus == self.editor.focus_handle(cx);
+            window.focus(if hidden { &self.focus } else { &focus }, cx);
+        }
         let content = if ready {
             div()
                 .size_full()
@@ -1223,22 +1244,26 @@ impl Render for Root {
             }))
             .on_action(cx.listener(|this, _: &Export, window, cx| this.show_export(window, cx)))
             .on_action(cx.listener(|this, _: &Open, _, cx| this.choose(false, cx)))
+            .on_action(cx.listener(|this, _: &New, window, cx| this.show_create(None, window, cx)))
             .on_action(cx.listener(|this, _: &Find, window, cx| {
                 if this.model.read(cx).project.is_some() {
                     this.find(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &input::Enter, window, cx| match this.screen() {
+                _ if this.create.is_some() => this.run_create(cx),
                 _ if this.export.is_some() => this.enter_export(cx),
                 "form" => this.submit(cx),
                 "grid" => this.next_cell(1, 0, window, cx),
                 _ => {}
             }))
             .on_action(cx.listener(|this, _: &input::Next, window, cx| match this.screen() {
+                _ if this.create.is_some() => {}
                 "grid" => this.next_cell(0, 1, window, cx),
                 _ => this.next_field(1, window, cx),
             }))
             .on_action(cx.listener(|this, _: &input::Previous, window, cx| match this.screen() {
+                _ if this.create.is_some() => {}
                 "grid" => this.next_cell(0, -1, window, cx),
                 _ => this.next_field(-1, window, cx),
             }))
@@ -1254,6 +1279,8 @@ impl Render for Root {
             }))
             .on_action(cx.listener(|this, _: &Cancel, _, cx| {
                 if this.menu.take().is_some() {
+                } else if this.create.is_some() {
+                    this.close_create(cx);
                 } else if this.export.is_some() {
                     this.close_export(cx);
                 } else {
@@ -1282,6 +1309,7 @@ impl Render for Root {
             .children(self.render_popups(window.viewport_size(), cx))
             .children(self.render_menu(window, cx))
             .children(self.render_export(cx))
+            .children(self.render_create(cx))
     }
 }
 

@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnimationExt as _, AnyElement, Context, Entity, Focusable, FontWeight, MouseButton, Role,
-    Subscription, Window, div, prelude::*, px,
+    AnimationExt as _, AnyElement, App, ClickEvent, Context, Div, Entity, Focusable, FontWeight,
+    MouseButton, Role, Stateful, Subscription, Window, div, prelude::*, px,
 };
 use te_core::output::{self, Settings};
 use te_core::rules::Severity;
@@ -12,6 +12,7 @@ use te_core::rules::Severity;
 use super::{EDGE, Root};
 use crate::build::{Export, target};
 use crate::input::{Changed, TextInput};
+use crate::theme::Theme;
 use crate::widgets::{button, glyph, icon, icon_button, input_box, link, motion, source, switch};
 
 /// 警告を一度に出す数。
@@ -29,7 +30,7 @@ pub struct Dialog {
 
 impl Root {
     pub fn show_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.export.is_some() {
+        if self.export.is_some() || self.create.is_some() {
             return;
         }
         self.model.update(cx, |model, _| {
@@ -188,14 +189,6 @@ impl Root {
             (_, _, false) => "このまま出力",
             _ => "PDFを出力",
         };
-        let row = |label: &'static str| {
-            div()
-                .min_h(px(40.))
-                .flex()
-                .items_center()
-                .gap(px(16.))
-                .child(div().w(px(84.)).flex_none().child(label))
-        };
         type Get = fn(&mut Settings) -> &mut bool;
         let switches: [(&'static str, Get); 3] = [
             ("途中のファイルを残さない", |s| &mut s.clean),
@@ -249,40 +242,10 @@ impl Root {
             )
         });
         let folder = dialog.folder.display().to_string();
-        let card = div()
-            .id("export")
-            .role(Role::Dialog)
-            .aria_label("PDFを出力")
-            .w(px(460.))
-            .max_h_full()
-            .overflow_y_scroll()
-            .p(px(24.))
-            .rounded(px(20.))
-            .bg(theme.card)
-            .shadow_lg()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .flex()
-            .flex_col()
+        let close = cx.listener(|this, _: &ClickEvent, _, cx| this.close_export(cx));
+        let card = sheet("export", "PDFを出力", &theme, close)
             .child(
-                div()
-                    .pb(px(12.))
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(17.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("PDFを出力"),
-                    )
-                    .child(
-                        icon_button("close-export", glyph::CLOSE, "閉じる", false, &theme)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_export(cx))),
-                    ),
-            )
-            .child(
-                row("保存先")
+                line("保存先")
                     .child(div().flex_1().min_w_0().truncate().child(source(folder)))
                     .child(link("export-folder", "選ぶ", &theme).on_click(cx.listener(
                         |this, _, _, cx| {
@@ -292,7 +255,7 @@ impl Root {
                         },
                     ))),
             )
-            .child(row("ファイル名").child(name).child(div().text_color(theme.sub).child(".pdf")))
+            .child(line("ファイル名").child(name).child(div().text_color(theme.sub).child(".pdf")))
             .child(div().h(px(8.)))
             .children(switches)
             .children(warnings)
@@ -317,21 +280,72 @@ impl Root {
                             .on_click(cx.listener(|this, _, _, cx| this.run_export(cx))),
                     ),
             );
-        Some(
+        Some(centered("export-in", card))
+    }
+}
+
+/// 窓の中央に出す画面の、題と閉じるボタンのある面。
+pub(super) fn sheet(
+    id: &'static str,
+    title: &'static str,
+    theme: &Theme,
+    close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Dialog)
+        .aria_label(title)
+        .w(px(460.))
+        .max_h_full()
+        .overflow_y_scroll()
+        .p(px(24.))
+        .rounded(px(20.))
+        .bg(theme.card)
+        .shadow_lg()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .child(
             div()
-                .absolute()
-                .inset_0()
-                .p(px(EDGE * 2.))
-                .occlude()
-                .bg(gpui::black().opacity(0.22))
+                .pb(px(12.))
                 .flex()
                 .items_center()
-                .justify_center()
-                .child(card.with_animation("card", motion::ease(360), |d, part| {
-                    d.mt(px(18. * (1. - part)))
-                }))
-                .with_animation("export-in", motion::ease(260), |d, part| d.opacity(part))
-                .into_any_element(),
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(17.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(icon_button("close", glyph::CLOSE, "閉じる", false, theme).on_click(close)),
         )
-    }
+}
+
+/// 見出しのある1行。
+pub(super) fn line(label: &'static str) -> Div {
+    div()
+        .min_h(px(40.))
+        .flex()
+        .items_center()
+        .gap(px(16.))
+        .child(div().w(px(84.)).flex_none().child(label))
+}
+
+/// 後ろを暗くして、窓の中央に出す。
+pub(super) fn centered(id: &'static str, card: Stateful<Div>) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .p(px(EDGE * 2.))
+        .occlude()
+        .bg(gpui::black().opacity(0.22))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            card.with_animation("card", motion::ease(360), |d, part| d.mt(px(18. * (1. - part)))),
+        )
+        .with_animation(id, motion::ease(260), |d, part| d.opacity(part))
+        .into_any_element()
 }

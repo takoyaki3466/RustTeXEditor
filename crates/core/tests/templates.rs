@@ -89,3 +89,27 @@ fn frames_set_in_the_style_file_are_found() {
     assert!(found.iter().all(|found| found.rule != "code-frame"), "{found:?}");
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// 作った文書は原本と同じで、原本は変わらず、書き換えられる。
+#[test]
+fn created_documents_match_the_originals() {
+    let folder = std::env::temp_dir().join(format!("texeditor-new-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    for package in library().list() {
+        if !package.has_original() {
+            eprintln!("原本がないため飛ばした：{}", package.key());
+            continue;
+        }
+        let target = folder.join(&package.manifest.name);
+        let root = package.create_document(&target).unwrap();
+        assert!(root.is_file(), "{}", package.key());
+        for path in package.provenance.original.keys() {
+            let made = target.join(path);
+            let original = std::fs::read(package.original().join(path)).unwrap();
+            assert_eq!(std::fs::read(&made).unwrap(), original, "{path}");
+            assert!(!std::fs::metadata(&made).unwrap().permissions().readonly(), "{path}");
+        }
+        assert!(package.changed_originals().is_empty());
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}

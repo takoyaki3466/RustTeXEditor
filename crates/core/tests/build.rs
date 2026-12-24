@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use te_core::engine::{self, Job, Outcome, Recipe, Toolchain};
 use te_core::project::digest;
-use te_core::{live, output};
+use te_core::{create, live, output, texlog};
 
 struct Folder(PathBuf);
 
@@ -79,4 +79,27 @@ fn the_copy_shows_unsaved_text_and_the_output_is_settled() {
     // 組めない文書では、PDF を返さない。
     fs::write(&main, TEXT.replace("\\section{One}", "\\undefinedcommand")).unwrap();
     assert!(!run(&folder.0, &tools, false, 8).success());
+}
+
+/// 空の文書は、書いた本文がそのまま PDF になる。
+#[test]
+fn a_blank_document_becomes_a_pdf() {
+    let tools = Toolchain::detect(None);
+    if tools.get("lualatex").is_none() {
+        return println!("lualatex がないため飛ばす");
+    }
+    let folder = Folder::new("blank");
+    let target = folder.0.join("新しい文書");
+    let root = create::blank(&target).unwrap();
+    let mut text = fs::read_to_string(&root).unwrap();
+    assert_eq!(text, create::BLANK);
+    let recipe = Recipe::new(engine::guess(&text).unwrap());
+    let job = Job { folder: target, root: "main.tex".into(), recipe, tools, quick: false };
+    let empty = engine::run(&job, &Arc::default()).unwrap();
+    assert!(!empty.success() && texlog::is_empty(&empty.log), "{}", empty.log);
+    text.insert_str(create::BLANK_START, "はじめての本文。");
+    fs::write(&root, &text).unwrap();
+    let outcome = engine::run(&job, &Arc::default()).unwrap();
+    assert!(outcome.success(), "{}", outcome.log);
+    assert!(fs::read(outcome.pdf.unwrap()).unwrap().starts_with(b"%PDF"));
 }

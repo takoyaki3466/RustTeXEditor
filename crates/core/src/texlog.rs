@@ -193,6 +193,11 @@ fn track_files(line: &str, files: &mut Vec<Option<String>>) {
     }
 }
 
+/// ページが1つもないため、PDF ができなかった。
+pub fn is_empty(log: &str) -> bool {
+    log.to_ascii_lowercase().contains("no pages of output")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

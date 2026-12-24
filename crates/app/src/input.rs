@@ -138,6 +138,11 @@ impl TextInput {
         self.select_to(self.content.len(), window, cx);
     }
 
+    /// 打てば置き換わるように、すべて選ぶ。
+    pub fn select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_all(&SelectAll, window, cx);
+    }
+
     fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
         self.move_to(0, window, cx);
     }

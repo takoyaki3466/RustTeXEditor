@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use toml::Table;
 
+use crate::create;
 use crate::diagnostics::{self, Origin};
 use crate::document::Document;
 use crate::encoding::Encoding;
@@ -319,32 +320,24 @@ impl Package {
         if !self.has_original() {
             return Err(io::Error::other("原本を取り込んでいません"));
         }
-        if fs::read_dir(target).is_ok_and(|mut entries| entries.next().is_some()) {
-            return Err(io::Error::other("フォルダが空ではありません"));
-        }
-        for path in self.provenance.original.keys() {
-            let path = join("", path).ok_or_else(|| io::Error::other("原本の名前が不正です"))?;
-            let to = target.join(&path);
-            if let Some(folder) = to.parent() {
-                fs::create_dir_all(folder)?;
-            }
-            fs::copy(self.original().join(&path), &to)?;
-            // 原本は読み取り専用にしてあるので、写したものは書けるようにする。
-            let mut permissions = fs::metadata(&to)?.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            permissions.set_readonly(false);
-            fs::set_permissions(&to, permissions)?;
-        }
         let root = self.manifest.roots.first().cloned();
-        let settings = project::Settings {
-            root: root.clone(),
-            template: Some(self.key()),
-            ..project::Settings::default()
-        };
-        let data = target.join(project::DATA);
-        fs::create_dir_all(&data)?;
-        let text = toml::to_string(&settings).map_err(io::Error::other)?;
-        write_whole(&data.join("project.toml"), text.as_bytes())?;
+        create::within(target, |made| {
+            for path in self.provenance.original.keys() {
+                let path =
+                    join("", path).ok_or_else(|| io::Error::other("原本の名前が不正です"))?;
+                // 配布物に混ざった、このアプリの設定は写さない。
+                if path.split('/').next() == Some(project::DATA) {
+                    continue;
+                }
+                let mut from = fs::File::open(self.original().join(&path))?;
+                made.file(&target.join(&path), &mut from)?;
+            }
+            made.settings(&project::Settings {
+                root: root.clone(),
+                template: Some(self.key()),
+                ..project::Settings::default()
+            })
+        })?;
         Ok(root.map_or_else(|| target.to_owned(), |root| target.join(root)))
     }
 

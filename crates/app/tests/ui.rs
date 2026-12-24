@@ -397,8 +397,15 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     // 保存すると、変わっていないファイルはそのまま残る。
     assert!(driver.model(cx, |model, cx| model.save(cx)));
     let made = folder.join("作った文書");
-    let target = made.clone();
-    driver.with(cx, |root, _, cx| root.create_at(target, cx));
+    let place = folder.to_owned();
+    driver.with(cx, |root, window, cx| {
+        root.show_create(None, window, cx);
+        root.base_create(Some("配布"), window, cx);
+        root.create_in(place, window, cx);
+        root.name_create("作った文書", window, cx);
+        root.run_create(cx);
+        assert_eq!(root.create_message(), None);
+    });
     until("作った文書が開く", 20, cx, |cx| {
         driver.model(cx, |model, _| {
             model.project.as_ref().is_some_and(|project| project.folder.ends_with("作った文書"))
@@ -408,6 +415,168 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     driver.shot("27-created", cx).await;
     let copied = std::fs::read(made.join("report.tex")).unwrap();
     assert_eq!(copied, std::fs::read(fixture().join("report.tex")).unwrap(), "原本と違う");
+}
+
+/// 空の文書とテンプレートから、新しい文書を作る。
+async fn new(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
+    pause(cx, 400).await;
+    driver.shot("30-welcome", cx).await;
+    let place = folder.join("置き場所");
+    std::fs::create_dir_all(place.join("使用中")).unwrap();
+    std::fs::write(place.join("使用中/main.tex"), "利用者のファイル").unwrap();
+
+    // 何も開いていなくても、キーで出して、Esc で閉じられる。
+    driver.key("ctrl-n", cx);
+    assert!(driver.with(cx, |root, _, _| root.is_creating()));
+    pause(cx, 60).await;
+    driver.key("escape", cx);
+    assert!(!driver.with(cx, |root, _, _| root.is_creating()));
+    pause(cx, 60).await;
+    driver.key("ctrl-n", cx);
+
+    // テンプレートの画面を開いている間も、閉じた後も、キーが届く。
+    driver.key("escape", cx);
+    pause(cx, 60).await;
+    driver.with(cx, |root, _, cx| root.show_templates(cx));
+    for _ in 0..2 {
+        pause(cx, 100).await;
+        driver.key("ctrl-n", cx);
+        assert!(driver.with(cx, |root, _, _| root.is_creating()), "キーが届かない");
+        pause(cx, 100).await;
+        driver.key("escape", cx);
+        pause(cx, 100).await;
+        driver.key("escape", cx);
+    }
+    assert_eq!(driver.screen(cx), "pdf");
+    pause(cx, 100).await;
+    driver.key("ctrl-n", cx);
+    assert!(driver.with(cx, |root, _, _| root.is_creating()));
+
+    // 作れない名前と、中身のあるフォルダでは、何も書かない。
+    let (here, gone) = (place.clone(), folder.join("ない場所"));
+    driver.with(cx, |root, window, cx| root.create_in(here, window, cx));
+    assert_eq!(driver.with(cx, |root, _, cx| root.create_name(cx)), Some("新しい文書".into()));
+    driver.shot("31-new", cx).await;
+    pause(cx, 60).await;
+    // 初めの名前は、打てば置き換わる。
+    driver.key("x", cx);
+    assert_eq!(driver.with(cx, |root, _, cx| root.create_name(cx)), Some("x".into()));
+    for (name, message) in [
+        ("", "名前を入れてください"),
+        ("a/b", "この名前は使えません"),
+        ("使用中", "同じ名前のフォルダがあります"),
+    ] {
+        driver.with(cx, |root, window, cx| root.name_create(name, window, cx));
+        driver.with(cx, |root, _, cx| {
+            root.run_create(cx);
+            assert_eq!(root.create_message(), Some(message));
+        });
+    }
+    driver.shot("32-taken", cx).await;
+    let kept = std::fs::read(place.join("使用中/main.tex")).unwrap();
+    assert_eq!(kept, "利用者のファイル".as_bytes());
+    assert_eq!(std::fs::read_dir(&place).unwrap().count(), 1);
+    let here = place.clone();
+    driver.with(cx, |root, window, cx| {
+        root.name_create("レポート", window, cx);
+        root.create_in(gone, window, cx);
+        root.run_create(cx);
+        assert_eq!(root.create_message(), Some("この場所は見つかりません"));
+        root.create_in(here, window, cx);
+        // 自分で書いた名前は、場所を変えても残る。
+        assert_eq!(root.create_name(cx), Some("レポート".into()));
+    });
+    pause(cx, 60).await;
+
+    // 空の文書を作り、そのまま書き始める。
+    driver.key("enter", cx);
+    until("空の文書が開く", 10, cx, |cx| {
+        driver.model(cx, |model, _| model.project.is_some())
+    })
+    .await;
+    pause(cx, 600).await;
+    assert!(!driver.with(cx, |root, _, _| root.is_creating()));
+    if tex {
+        // 本文がまだないことを、失敗として知らせない。
+        until("最初の組みが始まる", 10, cx, |cx| {
+            driver.model(cx, |model, _| model.is_building())
+        })
+        .await;
+        until("最初の組みが終わる", 120, cx, |cx| {
+            driver.model(cx, |model, _| !model.is_building())
+        })
+        .await;
+        assert_eq!(driver.model(cx, |model, _| model.notice.clone()), None);
+        assert!(driver.model(cx, |model, _| model.problems()).is_empty());
+        driver.shot("32b-empty", cx).await;
+    }
+    driver.key("a", cx);
+    let text = driver.text("main.tex", cx);
+    let mut expected = te_core::create::BLANK.to_owned();
+    expected.insert(te_core::create::BLANK_START, 'a');
+    assert_eq!(text, expected, "書き始める所が違う");
+    if tex {
+        assert_eq!(driver.model(cx, |model, _| model.engine()), Some("lualatex".into()));
+        driver.build(cx).await;
+        pause(cx, 600).await;
+    }
+    driver.shot("33-blank", cx).await;
+
+    // テンプレートを取り込んで承認すると、その画面から選んだ状態で作れる。
+    let source = folder.join("配布");
+    driver.with(cx, |root, _, cx| root.import(source, cx));
+    until("取り込みが終わる", 20, cx, |cx| {
+        driver.with(cx, |root, _, _| root.package_name() == Some("配布"))
+    })
+    .await;
+    driver.with(cx, |root, _, cx| root.approve(cx));
+    driver.key("b", cx);
+    let unsaved = driver.text("main.tex", cx);
+    driver.with(cx, |root, window, cx| {
+        root.run_menu("新しい文書", window, cx);
+        // 前に作った場所を覚えていて、使われている名前には番号が付く。
+        assert_eq!(root.create_name(cx), Some("新しい文書".into()));
+        root.close_create(cx);
+        root.create_from_detail(window, cx);
+        assert_eq!(root.create_name(cx), Some("配布".into()));
+    });
+    driver.shot("34-template", cx).await;
+
+    // 開いている文書を保存できなければ、作らない。
+    let open = place.join("レポート/main.tex");
+    let lock = |on: bool| {
+        let mut permissions = std::fs::metadata(&open).unwrap().permissions();
+        permissions.set_readonly(on);
+        std::fs::set_permissions(&open, permissions).unwrap();
+    };
+    lock(true);
+    driver.with(cx, |root, _, cx| {
+        root.run_create(cx);
+        assert_eq!(root.create_message(), Some("「main.tex」を保存できません"));
+    });
+    assert!(!place.join("配布").exists());
+    lock(false);
+    driver.with(cx, |root, _, cx| {
+        root.run_create(cx);
+        assert_eq!(root.create_message(), None);
+    });
+    until("作った文書が開く", 20, cx, |cx| {
+        driver.model(cx, |model, _| {
+            model.project.as_ref().is_some_and(|project| project.folder.ends_with("配布"))
+        })
+    })
+    .await;
+    assert_eq!(std::fs::read_to_string(&open).unwrap(), unsaved, "未保存の変更が消えた");
+    for file in ["main.tex", "report.tex"] {
+        let copied = std::fs::read(place.join("配布").join(file)).unwrap();
+        assert_eq!(copied, std::fs::read(fixture().join(file)).unwrap(), "原本と違う：{file}");
+    }
+    assert!(driver.model(cx, |model, _| model.package.is_some()), "テンプレートが付いていない");
+    driver.with(cx, |root, window, cx| {
+        root.show_create(None, window, cx);
+        root.base_create(Some("配布"), window, cx);
+        assert_eq!(root.create_name(cx), Some("配布 2".into()));
+    });
 }
 
 /// 新しい版への引き継ぎと、共通の決まりの取り出し・継承。
@@ -925,7 +1094,7 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// 同時に進められる部分。それぞれ別の窓と、別のフォルダで動く。
-const PARTS: [&str; 5] = ["main", "live", "export", "fix", "kits"];
+const PARTS: [&str; 6] = ["main", "new", "live", "export", "fix", "kits"];
 
 fn main() {
     let part = std::env::var("TE_PART").unwrap_or_default();
@@ -980,6 +1149,8 @@ fn main() {
                 measure(&driver, &folder, cx).await;
             } else if part == "main" {
                 scenario(&driver, &folder, tex, cx).await;
+            } else if part == "new" {
+                new(&driver, &folder, tex, cx).await;
             } else if tex {
                 pdf(&driver, &folder, &part, cx).await;
             }

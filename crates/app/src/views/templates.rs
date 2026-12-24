@@ -1,9 +1,9 @@
-//! テンプレートの一覧、取り込み、確認、承認、文書の作成。
+//! テンプレートの一覧、取り込み、確認、承認。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{AnyElement, Context, Div, FontWeight, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, Window, div, prelude::*, px};
 use te_core::engine::{self, Job, Toolchain};
 use te_core::project::Project;
 use te_core::rules::{Basis, Profile, Rule, Severity, Status};
@@ -12,6 +12,7 @@ use te_core::template::{self, Package, Report};
 use super::Root;
 use super::popup::{Body, Popup};
 use crate::model::now;
+use crate::system;
 use crate::widgets::{self, button, link, row, switch};
 
 /// 開いているテンプレート。
@@ -362,10 +363,11 @@ impl Root {
         } else if ruled {
             None
         } else if package.has_original() {
-            Some(
-                self.done_button("文書を作る")
-                    .on_click(Self::act(popup, cx, |this, _, cx| this.create_document(cx))),
-            )
+            Some(self.done_button("文書を作る").on_click(Self::act(
+                popup,
+                cx,
+                |this, window, cx| this.create_from_detail(window, cx),
+            )))
         } else {
             Some(button("fill", "配布物の zip を選ぶ", false, &theme).on_click(Self::act(
                 popup,
@@ -397,6 +399,12 @@ impl Root {
                     )
                     .children(main),
             )
+    }
+
+    /// 開いているテンプレートを選んだ状態で、「新しい文書」を出す。
+    pub fn create_from_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.detail_open().map(Detail::key);
+        self.show_create(key.as_deref(), window, cx);
     }
 
     pub(super) fn detail_open(&self) -> Option<&Detail> {
@@ -453,30 +461,12 @@ impl Root {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
     ) {
-        let start = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join("Documents");
-        let answer = cx.prompt_for_new_path(&start, Some(name));
+        let answer = cx.prompt_for_new_path(&system::documents(), Some(name));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = answer.await else { return };
             let _ = this.update(cx, |this, cx| then(this, path, cx));
         })
         .detach();
-    }
-
-    fn create_document(&mut self, cx: &mut Context<Self>) {
-        let Some(detail) = self.detail_open() else { return };
-        let name = detail.package.manifest.name.clone();
-        self.ask_folder(&name, cx, |this, path, cx| this.create_at(path, cx));
-    }
-
-    pub fn create_at(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(detail) = self.detail_open() else { return };
-        match detail.package.create_document(&path) {
-            Ok(root) => self.open_path(root, cx),
-            Err(error) => self.model.update(cx, |model, cx| model.say(error.to_string(), cx)),
-        }
     }
 
     fn export_request(&mut self, cx: &mut Context<Self>) {

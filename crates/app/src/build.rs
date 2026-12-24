@@ -30,6 +30,8 @@ const WATCH: Duration = Duration::from_secs(2);
 /// 参照が落ち着くまで、続けて組み直す回数。
 const SETTLE: u8 = 3;
 
+const EMPTY: &str = "本文がまだありません";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Goal {
     /// 写しで組み、画面に出す。
@@ -369,7 +371,7 @@ impl Model {
                     self.past.0[usize::from(goal != Goal::Live)] =
                         running.stages.times(Instant::now());
                 }
-                unsettled = self.take(finished, goal, revisions, cx);
+                unsettled = self.take(finished, goal, running.forced, revisions, cx);
             }
         }
         if let Some(forced) = self.live.again.take() {
@@ -385,6 +387,7 @@ impl Model {
         &mut self,
         finished: Finished,
         goal: Goal,
+        forced: bool,
         revisions: BTreeMap<String, u64>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -399,6 +402,9 @@ impl Model {
         }
         self.log = outcome.log;
         let done = pdf.is_some();
+        let failed = self.compiled.iter().any(|d| d.severity == Severity::Error);
+        // 書き始めたばかりで、出すページがない。
+        let empty = !done && !failed && texlog::is_empty(&self.log);
         if let Some((pdf, sync)) = pdf {
             let pages = pdf.pages.len();
             self.built =
@@ -414,14 +420,19 @@ impl Model {
                 None => {
                     self.export = Export::Idle;
                     let first = self.compiled.iter().find(|d| d.severity == Severity::Error);
-                    let why = first.map_or_else(
-                        || "PDF を作れませんでした".to_owned(),
-                        |d| format!("PDF を作れませんでした。{}", d.message),
-                    );
+                    let why = match first {
+                        _ if empty => EMPTY.to_owned(),
+                        Some(d) => format!("PDF を作れませんでした。{}", d.message),
+                        None => "PDF を作れませんでした".to_owned(),
+                    };
                     cx.emit(Event::Exported(Err(why)));
                 }
             }
-        } else if !done && !self.compiled.iter().any(|d| d.severity == Severity::Error) {
+        } else if empty {
+            if forced {
+                self.say(EMPTY, cx);
+            }
+        } else if !done && !failed {
             self.say("PDF を作れませんでした", cx);
         }
         unsettled
