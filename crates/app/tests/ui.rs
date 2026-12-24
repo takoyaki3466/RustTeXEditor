@@ -547,6 +547,7 @@ async fn pdf(driver: &Driver, folder: &Path, part: &str, cx: &mut AsyncApp) {
         live(driver, folder, cx).await;
     } else {
         export(driver, folder, cx).await;
+        mistakes(driver, cx).await;
     }
 }
 
@@ -648,6 +649,39 @@ async fn export(driver: &Driver, folder: &Path, cx: &mut AsyncApp) {
     assert!(std::fs::read(target.join("報告.pdf")).unwrap().starts_with(b"%PDF"));
     assert!(!folder.join("文書/.texeditor/build").exists());
     driver.shot("19d-exported", cx).await;
+}
+
+/// TeX のエラーを、図解と日本語で説明する。
+async fn mistakes(driver: &Driver, cx: &mut AsyncApp) {
+    let before = driver.text("report.tex", cx);
+    let bad = te_core::document::Edit::insert(0, "\\undefinedcommand ");
+    driver.model(cx, |model, cx| model.edit(bad, false, cx));
+    let find = |model: &tex_editor::model::Model| {
+        model.problems().into_iter().find(|problem| problem.rule == "tex-error")
+    };
+    until("エラーが出る", 60, cx, |cx| driver.model(cx, |model, _| find(model).is_some())).await;
+    let problem = driver.model(cx, |model, _| find(model).unwrap());
+    assert_eq!(problem.message, "コマンド「\\undefinedcommand」が定義されていません");
+    let line = problem.log_line.unwrap();
+    let log = driver.model(cx, |model, _| model.log.lines().nth(line).unwrap().to_owned());
+    assert!(log.contains("Undefined control sequence"), "{log}");
+    driver.with(cx, |root, _, cx| assert!(root.show_problem("tex-error", cx)));
+    driver.shot("20a-error", cx).await;
+    pause(cx, 4500).await;
+    driver.shot("20b-error", cx).await;
+    driver.with(cx, |root, _, cx| root.show_log(Some(line), cx));
+    driver.model(cx, |model, cx| {
+        model.change_settings(cx, |s| s.theme = tex_editor::settings::ThemeMode::Dark);
+    });
+    driver.shot("20c-log", cx).await;
+    driver.key("escape", cx);
+    driver.key("escape", cx);
+    assert_eq!(driver.screen(cx), "pdf");
+    driver.model(cx, |model, cx| {
+        model.change_settings(cx, |s| s.theme = tex_editor::settings::ThemeMode::Light);
+        let now = model.project.as_ref().unwrap().document("report.tex").unwrap().text().len();
+        model.edit(te_core::document::Edit::new(0..now, before), false, cx);
+    });
 }
 
 /// 長い文書で、1字を入れてから描き終わるまでと、調べ直しの時間を測る（`TE_MEASURE`）。

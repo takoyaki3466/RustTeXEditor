@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod document;
 pub mod encoding;
 pub mod engine;
+pub mod explain;
 pub mod figure;
 pub mod fixes;
 pub mod index;

@@ -106,6 +106,7 @@ impl Context<'_> {
                     line: current.as_ref().map(|span| document.line_of(span.start)),
                     span: current,
                     file: Some(path),
+                    log_line: None,
                 });
             }
         }

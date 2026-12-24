@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::explain::explain;
 use crate::index::{Environment, Index, Problem, Span, is_code, is_tabular};
 use crate::project::{AssetKind, Project, RelationKind, is_style};
 use crate::rules::{Action, Facts, Position, Profile, Rule, Severity};
@@ -30,6 +31,8 @@ pub struct Diagnostic {
     pub span: Option<Span>,
     /// 0 から数えた行。位置がわからなければ `None`。
     pub line: Option<usize>,
+    /// TeX の記録の、元の行（0 から）。
+    pub log_line: Option<usize>,
 }
 
 /// 文書のようす。規則の条件に使う。
@@ -74,6 +77,7 @@ impl Check<'_> {
             file,
             span,
             line,
+            log_line: None,
         });
         self.found.last_mut().expect("いま入れたばかり")
     }
@@ -584,7 +588,11 @@ pub fn from_log(project: &Project, messages: &[Message], run: u64) -> Vec<Diagno
         }
         let quoted = || message.text.split(['`', '\'']).nth(1).unwrap_or_default().to_owned();
         let (rule, text) = match message.topic {
-            Topic::Error => ("tex-error", translate(&message.text)),
+            Topic::Error => {
+                // 辞書にないものは訳さない。元の文は詳細に出る。
+                let text = explain(&message.text).map(|found| found.message);
+                ("tex-error", text.unwrap_or_else(|| "TeX がこの行で止まりました".to_owned()))
+            }
             Topic::Overfull if message.points < 1. => continue,
             Topic::Overfull => {
                 let table = file
@@ -620,7 +628,10 @@ pub fn from_log(project: &Project, messages: &[Message], run: u64) -> Vec<Diagno
             {
                 continue;
             }
-            Topic::Warning => ("tex-warning", message.text.clone()),
+            Topic::Warning => {
+                let text = explain(&message.text).map(|found| found.message);
+                ("tex-warning", text.unwrap_or_else(|| "TeX からの注意があります".to_owned()))
+            }
         };
         let severity = match message.topic {
             // 利用者の文書の外で出た注意は、直しようがないので控えめに扱う。
@@ -650,8 +661,11 @@ pub fn from_log(project: &Project, messages: &[Message], run: u64) -> Vec<Diagno
             file,
             span,
             line,
+            log_line: Some(message.log_line),
         };
-        if !found.contains(&next) {
+        let same =
+            |known: &Diagnostic| *known == Diagnostic { log_line: known.log_line, ..next.clone() };
+        if !found.iter().any(same) {
             found.push(next);
         }
     }
@@ -684,33 +698,6 @@ fn table_at(
             }
         })
         .max()
-}
-
-/// よくあるエラーだけを日本語にする。元の文は詳細に残る。
-fn translate(text: &str) -> String {
-    let quoted = || text.split(['`', '\'']).nth(1).unwrap_or_default();
-    if let Some(command) = text.strip_prefix("Undefined control sequence ") {
-        format!("コマンド「{command}」が定義されていません")
-    } else if text.starts_with("Missing $ inserted") {
-        "数式の外で、数式だけの記号を使っています".to_owned()
-    } else if text.contains("Runaway argument") || text.starts_with("Paragraph ended before") {
-        "「}」が足りない可能性があります".to_owned()
-    } else if text.starts_with("Too many }'s") {
-        "「}」が余分です".to_owned()
-    } else if text.starts_with("Extra alignment tab") {
-        "表の列が、列指定より多くあります".to_owned()
-    } else if text.starts_with("Misplaced alignment tab") {
-        "「&」は表の外では「\\&」と書きます".to_owned()
-    } else if text.contains("Environment") && text.contains("undefined") {
-        format!(
-            "環境「{}」が定義されていません",
-            text.split_whitespace().skip_while(|w| *w != "Environment").nth(1).unwrap_or_default()
-        )
-    } else if text.contains("not found") && text.contains("File `") {
-        format!("ファイル「{}」がありません", quoted())
-    } else {
-        text.to_owned()
-    }
 }
 
 #[cfg(test)]
@@ -747,6 +734,24 @@ mod tests {
                 ("unused-file", None),
             ]
         );
+    }
+
+    #[test]
+    fn works_are_unique_and_cited() {
+        let text = |cite: &str| {
+            format!(
+                "\\documentclass{{article}}\n\\begin{{document}}\n{cite}\n\\begin{{thebibliography}}{{9}}\n\\bibitem{{a}} x\n\\bibitem{{b}} y\n\\bibitem{{b}} z\n\\end{{thebibliography}}\n\\end{{document}}\n"
+            )
+        };
+        let found = |cite: &str| {
+            let folder = Folder::new(&[("main.tex", text(cite).as_bytes())]);
+            let project = Project::open(&folder.0).unwrap();
+            let found = check(&project, &Profile::default(), &Facts::default());
+            found.into_iter().map(|d| (d.rule, d.severity)).collect::<Vec<_>>()
+        };
+        let twice = ("bibitem".to_owned(), Severity::Warning);
+        assert_eq!(found("\\cite{b}"), [twice.clone(), ("unused-work".into(), Severity::Info)]);
+        assert_eq!(found("\\nocite{*}"), [twice]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! 窓の中身。左に構成、中央にソース、右に PDF。
 
 mod changes;
+mod diagrams;
 mod export;
 mod form;
 mod grid;
@@ -133,6 +134,7 @@ pub struct Root {
     column: ScrollHandle,
     /// 最後に描いたときの、ポップアップの大きさ。
     sizes: popup::Sizes,
+    diagrams: diagrams::Loaded,
     /// 閉じている途中のもの。
     leaving: Vec<popup::Leaving>,
     menu: Option<(Point<Pixels>, Vec<MenuItem>)>,
@@ -246,6 +248,7 @@ impl Root {
             serial: 0,
             column: ScrollHandle::new(),
             sizes: Rc::default(),
+            diagrams: Default::default(),
             leaving: Vec::new(),
             menu: None,
             export: None,
@@ -1053,7 +1056,7 @@ impl Root {
             .when(logged, |d| {
                 d.child(div().px(px(12.)).child(link("log", "TeX の記録を見る", &theme).on_click(
                     cx.listener(|this, _, _, cx| {
-                        this.open_popup(Body::Log, None, cx);
+                        this.open_popup(Body::Log(None), None, cx);
                     }),
                 )))
             })
@@ -1258,6 +1261,10 @@ impl Root {
         self.jump(&problem, cx);
         self.open_popup(Body::Problem(problem), None, cx);
         true
+    }
+
+    pub fn show_log(&mut self, line: Option<usize>, cx: &mut Context<Self>) {
+        self.open_popup(Body::Log(line), None, cx);
     }
 
     pub fn show_options(&mut self, cx: &mut Context<Self>) {

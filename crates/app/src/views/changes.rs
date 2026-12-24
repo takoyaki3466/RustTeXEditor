@@ -1,8 +1,9 @@
 //! 変更の確認、問題の詳しい説明と直し方、検索、コンパイルの記録。
 
-use gpui::{Context, Div, Window, div, prelude::*, px};
+use gpui::{Context, Div, FontWeight, Window, div, prelude::*, px};
 use te_core::diagnostics::{Diagnostic, Origin};
 use te_core::document::{self, Hunk};
+use te_core::explain::{diagram, explain};
 use te_core::fixes::Fix;
 use te_core::index::is_tabular;
 use te_core::project::{AssetKind, HistoryEntry};
@@ -13,7 +14,7 @@ use super::popup::{Body, Popup};
 use super::{PAGE, Root};
 use crate::editor::FONT;
 use crate::theme::alpha;
-use crate::widgets::{button, glyph, icon, input_box, row, segment, segments, source};
+use crate::widgets::{button, glyph, icon, input_box, link, row, segment, segments, source};
 
 /// 差分のもと。本文が変わったら、ここから作り直す。
 #[derive(Clone)]
@@ -270,7 +271,15 @@ impl Root {
             }
         };
         let fixes = self.model.read(cx).fixes(problem);
-        let detail = (problem.detail != problem.message).then(|| problem.detail.clone());
+        let compiled = matches!(problem.origin, Origin::Compile { .. });
+        let known = compiled.then(|| explain(&problem.detail)).flatten();
+        // 説明できるときは、TeX の文は記録のほうで見せる。
+        let raw = compiled && known.is_none() && problem.rule.starts_with("tex-");
+        let detail =
+            (raw || !compiled && problem.detail != problem.message).then(|| problem.detail.clone());
+        let hint = known.map(|known| known.hint);
+        let picture = diagram(problem).and_then(|kind| self.render_diagram(popup, kind, cx));
+        let log = problem.log_line.filter(|_| !self.model.read(cx).log.is_empty());
         let facts = [("場所", place), ("見つけた方法", origin), ("規則", problem.rule.clone())];
         div()
             .flex()
@@ -285,11 +294,20 @@ impl Root {
                     .child(icon(glyph::WARNING, 14.).mt(px(4.)).text_color(color))
                     .child(div().flex_1().min_w_0().child(source(problem.message.clone()))),
             )
+            .children(picture)
             .children(detail.filter(|text| !text.is_empty()).map(|text| {
-                let raw = matches!(problem.origin, Origin::Compile { .. });
                 div().px(px(12.)).when(raw, |d| d.font_family(FONT)).child(source(text))
             }))
-            .when(!fixes.is_empty(), |d| d.child(self.fix_list(popup, fixes, cx)))
+            .when(hint.is_some() || !fixes.is_empty(), |d| {
+                d.child(self.fix_list(popup, hint, fixes, cx))
+            })
+            .children(log.map(|line| {
+                div().px(px(12.)).flex().child(link("log", "TeX の記録を見る", &theme).on_click(
+                    Self::act(popup, cx, move |this, _, cx| {
+                        this.open_popup(Body::Log(Some(line)), None, cx);
+                    }),
+                ))
+            }))
             .child(div().px(px(12.)).flex().flex_col().gap(px(4.)).text_color(theme.sub).children(
                 facts.into_iter().map(|(name, value)| {
                     div()
@@ -301,12 +319,19 @@ impl Root {
             ))
     }
 
-    fn fix_list(&self, popup: &Popup, fixes: Vec<Fix>, cx: &mut Context<Self>) -> Div {
+    fn fix_list(
+        &self,
+        popup: &Popup,
+        hint: Option<&'static str>,
+        fixes: Vec<Fix>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = self.theme;
         div()
             .flex()
             .flex_col()
-            .child(div().px(px(12.)).child("直し方"))
+            .child(div().px(px(12.)).font_weight(FontWeight::SEMIBOLD).child("直し方"))
+            .children(hint.map(|hint| div().px(px(12.)).pt(px(4.)).child(source(hint))))
             .children(fixes.into_iter().enumerate().map(|(number, fix)| {
                 if fix.edits.is_empty() {
                     return div()
@@ -351,7 +376,7 @@ impl Root {
     }
 
     pub(super) fn render_width(&self, popup: &Popup, cx: &mut Context<Self>) -> Div {
-        self.fix_list(popup, self.width_fixes(popup, cx), cx)
+        self.fix_list(popup, None, self.width_fixes(popup, cx), cx)
     }
 
     // ---- 検索 ----
@@ -575,14 +600,36 @@ impl Root {
 
     // ---- 記録 ----
 
-    pub(super) fn render_log(&self, popup: &Popup, cx: &mut Context<Self>) -> Div {
-        let log = &self.model.read(cx).log;
+    pub(super) fn render_log(
+        &self,
+        popup: &Popup,
+        line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let lines: Vec<&str> = self.model.read(cx).log.lines().collect();
+        let text = |lines: &[&str]| source(lines.join("\n"));
+        let body = || div().px(px(12.)).pb(px(8.)).font_family(FONT).text_size(px(12.));
+        if let Some(line) = line.filter(|line| *line < lines.len()) {
+            let from = line.saturating_sub(4 + popup.limit - PAGE);
+            let to = (line + 1 + popup.limit / 2).min(lines.len());
+            let shown = body()
+                .when(from < line, |d| d.child(text(&lines[from..line])))
+                .child(
+                    div()
+                        .mx(px(-6.))
+                        .px(px(6.))
+                        .rounded(px(6.))
+                        .bg(alpha(theme.danger, 0.14))
+                        .child(text(&lines[line..=line])),
+                )
+                .when(line + 1 < to, |d| d.child(text(&lines[line + 1..to])));
+            let more = from > 0 || to < lines.len();
+            return div().child(shown).when(more, |d| d.child(self.more(popup, cx)));
+        }
         // 大きな記録は、終わりのほうに結果がある。
-        let lines: Vec<&str> = log.lines().collect();
         let skipped = lines.len().saturating_sub(popup.limit * 2);
-        let text = lines[skipped..].join("\n");
-        div().when(skipped > 0, |d| d.child(self.more(popup, cx))).child(
-            div().px(px(12.)).pb(px(8.)).font_family(FONT).text_size(px(12.)).child(source(text)),
-        )
+        let shown = body().child(text(&lines[skipped..]));
+        div().when(skipped > 0, |d| d.child(self.more(popup, cx))).child(shown)
     }
 }

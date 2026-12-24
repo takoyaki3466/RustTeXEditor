@@ -51,7 +51,8 @@ pub(super) enum Body {
     Template(Detail),
     Options,
     Encodings,
-    Log,
+    /// TeX の記録。行があれば、その行を開く。
+    Log(Option<usize>),
     /// 変更の確認だけを出すもの。
     Changes,
 }
@@ -69,6 +70,8 @@ pub(super) struct Popup {
     pub(super) refused: Option<(Source, Stamp)>,
     folded: bool,
     wide: bool,
+    /// 図解を再生した回数。
+    pub(super) plays: usize,
     /// 長い一覧を、どこまで出すか。
     pub(super) limit: usize,
 }
@@ -88,7 +91,7 @@ impl Body {
             Self::Template(_) => "template",
             Self::Options => "options",
             Self::Encodings => "encodings",
-            Self::Log => "log",
+            Self::Log(_) => "log",
             Self::Changes => "changes",
         }
     }
@@ -134,6 +137,9 @@ impl Root {
             Some(at) => {
                 let mut popup = self.popups.remove(at);
                 popup.folded = false;
+                if matches!(body, Body::Log(_)) {
+                    (popup.body, popup.limit) = (body, PAGE);
+                }
                 popup
             }
             None => {
@@ -154,6 +160,7 @@ impl Root {
                     refused: None,
                     folded: false,
                     wide: false,
+                    plays: 0,
                     limit: PAGE,
                 }
             }
@@ -206,6 +213,7 @@ impl Root {
         let at = self.popups.iter().position(|popup| popup.id == id)?;
         let popup = self.popups.remove(at);
         self.fade(id, at, cx);
+        self.drop_diagrams(cx);
         if self.active == Some(id) {
             self.active = self.popups.first().map(|popup| popup.id);
         }
@@ -469,7 +477,7 @@ impl Root {
             Body::Template(detail) => detail.name().to_owned(),
             Body::Options => "設定".into(),
             Body::Encodings => "読める文を選んでください".into(),
-            Body::Log => "TeX の記録".into(),
+            Body::Log(_) => "TeX の記録".into(),
             Body::Changes => "変更の確認".into(),
         }
     }
@@ -654,7 +662,7 @@ impl Root {
             Body::Template(detail) => self.render_template(popup, detail, cx),
             Body::Options => self.render_options(popup, cx),
             Body::Encodings => self.render_encodings(cx),
-            Body::Log => self.render_log(popup, cx),
+            Body::Log(line) => self.render_log(popup, *line, cx),
             Body::Changes => div(),
         }
     }
