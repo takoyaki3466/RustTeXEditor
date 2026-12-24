@@ -132,6 +132,7 @@ impl Body {
             }
             (Self::Form(a), Self::Form(b)) => a.task == b.task,
             (Self::Template(a), Self::Template(b)) => a.key() == b.key(),
+            (Self::Versions(a), Self::Versions(b)) => a.is_same(b),
             (Self::Changes, _) => false,
             _ => std::mem::discriminant(self) == std::mem::discriminant(other),
         }
@@ -156,7 +157,7 @@ impl Root {
             Some(at) => {
                 let mut popup = self.popups.remove(at);
                 popup.folded = false;
-                if matches!(body, Body::Log(_)) {
+                if matches!(body, Body::Log(_) | Body::Versions(_)) {
                     (popup.body, popup.limit) = (body, PAGE);
                 }
                 popup

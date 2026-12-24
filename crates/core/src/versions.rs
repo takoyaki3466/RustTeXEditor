@@ -296,6 +296,11 @@ pub fn carry(old: &Package, new: &Package, ids: &[String], time: u64) -> io::Res
     if !new.is_draft() {
         return Err(io::Error::other("引き継ぐ先は、確認待ちの版だけです"));
     }
+    // 比べた後に、答えの取り込みや承認で変わっていることがある。
+    if !new.folder.join("manifest.toml").is_file() {
+        return Err(io::Error::other("この版は、もう確認待ちではありません"));
+    }
+    let new = &Package::load(&new.folder)?;
     let known: Vec<&str> = new.rules.iter().map(|rule| rule.id.as_str()).collect();
     let mut rules = tables(&new.folder.join(CARRIED_RULES), "rule")?;
     let mut wanted: BTreeSet<String> = BTreeSet::new();
@@ -647,6 +652,17 @@ mod tests {
         let ids: Vec<_> = answered.rules.iter().map(|rule| rule.id.as_str()).collect();
         assert_eq!(ids, ["frame", "depth"]);
         assert!(!answered.has_errors(), "{:?}", answered.issues);
+
+        // 比べたときの古い内容を渡しても、後から取り込んだ答えを消さない。
+        let again = carry(&old, &next, &["paper".to_owned()], 6).unwrap();
+        let ids: Vec<_> = again.rules.iter().map(|rule| rule.id.as_str()).collect();
+        assert_eq!(ids, ["frame", "depth", "paper"]);
+        assert!(carry(&old, &new, &["frame".to_owned()], 6).is_err(), "同じ規則を重ねない");
+        // 承認して移した後に、確認待ちの版を作り直さない。
+        let moved = folder.0.join("moved");
+        fs::rename(&next.folder, &moved).unwrap();
+        assert!(carry(&old, &next, &["lost".to_owned()], 7).is_err());
+        assert!(!next.folder.exists());
         make_writable(&folder.0);
     }
 

@@ -32,6 +32,11 @@ impl Versions {
         format!("{} の違い", title(&self.new))
     }
 
+    /// 同じ版についての画面か。
+    pub(super) fn is_same(&self, other: &Self) -> bool {
+        (self.new.key(), self.new.is_draft()) == (other.new.key(), other.new.is_draft())
+    }
+
     fn old(&self) -> Option<&Package> {
         self.others.get(self.at?)
     }
@@ -157,6 +162,11 @@ impl Root {
     pub fn version_names(&mut self) -> Vec<String> {
         let others = self.versions_mut().map(|versions| &versions.others);
         others.into_iter().flatten().map(|other| other.manifest.name.clone()).collect()
+    }
+
+    #[doc(hidden)]
+    pub fn versions_of(&mut self) -> Option<&str> {
+        Some(self.versions_mut()?.new.manifest.name.as_str())
     }
 
     /// 比べた結果。通し確認で使う。

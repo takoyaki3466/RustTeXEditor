@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Entity, IntoElement, Render, Window, div, linear_color_stop,
+    AnyElement, Context, Entity, IntoElement, Render, Task, Window, div, linear_color_stop,
     linear_gradient, prelude::*, px, relative,
 };
 
@@ -85,6 +85,8 @@ pub struct Progress {
     shown: f32,
     opacity: f32,
     last: Instant,
+    /// 動きを減らす設定で、次に描き直すまで。
+    tick: Option<Task<()>>,
 }
 
 /// 目標へ近づく割合。描く間隔が変わっても、同じ速さに見える。
@@ -95,7 +97,16 @@ fn toward(from: f32, to: f32, step: f32, time: f32) -> f32 {
 impl Progress {
     pub fn new(model: Entity<Model>, _: &mut Context<Self>) -> Self {
         let last = Instant::now();
-        Self { model, id: 0, place: Place::Edge, stage: "", shown: 0., opacity: 0., last }
+        Self {
+            model,
+            id: 0,
+            place: Place::Edge,
+            stage: "",
+            shown: 0.,
+            opacity: 0.,
+            last,
+            tick: None,
+        }
     }
 
     pub fn place(&self, cx: &gpui::App) -> Place {
@@ -205,11 +216,10 @@ impl Render for Progress {
         }
         if still {
             // 動きを減らす設定なら、ときどき形だけを新しくする。
-            cx.spawn(async move |this, cx| {
+            self.tick = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(300)).await;
                 let _ = this.update(cx, |_, cx| cx.notify());
-            })
-            .detach();
+            }));
         } else {
             window.request_animation_frame();
         }

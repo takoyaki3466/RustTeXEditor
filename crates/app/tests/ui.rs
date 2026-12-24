@@ -477,6 +477,13 @@ async fn kits(driver: &Driver, folder: &Path, cx: &mut AsyncApp) {
         assert_eq!(root.package_name(), Some("kit2026"), "{old}");
     });
     driver.shot("28b-carried", cx).await;
+    // 別の版の違いを開いたままでも、いま見ている版の違いを出す。
+    let other = make("kit2027", &style.replace('図', "図 "));
+    import(other, "kit2027", cx).await;
+    driver.with(cx, |root, _, cx| {
+        root.show_versions(cx);
+        assert_eq!(root.versions_of(), Some("kit2027"));
+    });
 
     driver.with(cx, |root, _, cx| {
         root.show_templates(cx);
