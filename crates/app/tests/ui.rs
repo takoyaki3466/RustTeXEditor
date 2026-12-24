@@ -688,6 +688,12 @@ async fn live(driver: &Driver, folder: &Path, cx: &mut AsyncApp) {
 
     // 画像が外で変わったら、入力がなくても組み直す。
     until("元に戻した本文で組み終わる", 60, cx, |cx| fresh(cx)).await;
+    driver.key("f5", cx);
+    pause(cx, 1300).await;
+    driver.shot("19g-card", cx).await;
+    until("F5 で組み終わる", 60, cx, |cx| fresh(cx)).await;
+    pause(cx, 900).await;
+    assert_eq!(driver.with(cx, |root, _, cx| root.progress(cx)), 0., "終わった後も出ている");
     pause(cx, 2500).await;
     let third = run(cx);
     let figures = folder.join("文書/figures");
@@ -735,6 +741,16 @@ async fn export(driver: &Driver, folder: &Path, cx: &mut AsyncApp) {
         model.edit(te_core::document::Edit::new(0..now, before), false, cx);
     });
     driver.with(cx, |root, _, cx| root.run_export(cx));
+    // 進みぐあいは、戻らずに進む。
+    let mut last = 0.;
+    for name in ["19e-progress", "19f-progress"] {
+        pause(cx, 1200).await;
+        let now = driver.with(cx, |root, _, cx| root.progress(cx));
+        assert!(now >= last, "{now} < {last}");
+        last = now;
+        driver.shot(name, cx).await;
+    }
+    assert!(last > 0.1, "進みぐあいが出ない");
     until("出力が終わる", 120, cx, |cx| {
         driver.with(cx, |root, _, _| !root.is_exporting() || root.export_message().is_some())
     })
@@ -943,6 +959,7 @@ fn main() {
     if !tex {
         println!("TeX がないため、PDF に関わる確認を飛ばす");
     }
+    let name = part.clone();
     gpui_platform::application().run(move |cx| {
         let model = tex_editor::init(paths, cx);
         views::open(model.clone(), cx);
@@ -965,4 +982,7 @@ fn main() {
         })
         .detach();
     });
+    // 最後まで進めば、上で終わっている。
+    eprintln!("通し確認 {name}：途中で窓が閉じた");
+    std::process::exit(1);
 }

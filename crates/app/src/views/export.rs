@@ -80,6 +80,12 @@ impl Root {
         }
     }
 
+    /// いま出している進みぐあい。出していなければ 0。
+    #[doc(hidden)]
+    pub fn progress(&self, cx: &gpui::App) -> f32 {
+        self.progress.read(cx).shown()
+    }
+
     pub fn is_exporting(&self) -> bool {
         self.export.is_some()
     }
@@ -301,7 +307,7 @@ impl Root {
                             .flex_1()
                             .min_w_0()
                             .when(dialog.message.is_some(), |d| d.text_color(theme.danger))
-                            .when(running, |d| d.text_color(theme.sub).child("作成中"))
+                            .when(running, |d| d.child(self.progress.clone()))
                             .children(dialog.message.clone().map(source)),
                     )
                     .child(

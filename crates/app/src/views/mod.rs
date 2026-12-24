@@ -40,6 +40,7 @@ use crate::glass::surface;
 use crate::input::{self, TextInput};
 use crate::model::{Event, Model};
 use crate::preview::Preview;
+use crate::progress::{Place, Progress};
 use crate::theme::{Theme, alpha};
 use crate::widgets::{button, capsule, drawing, glyph, icon, link, motion, source, tip};
 
@@ -125,6 +126,7 @@ pub struct Root {
     model: Entity<Model>,
     editor: Entity<Editor>,
     preview: Entity<Preview>,
+    progress: Entity<Progress>,
     focus: FocusHandle,
     theme: Theme,
     /// PDF の上に積むもの。先頭が一番上。
@@ -162,6 +164,7 @@ impl Root {
     fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| Editor::new(model.clone(), window, cx));
         let preview = cx.new(|cx| Preview::new(model.clone(), cx));
+        let progress = cx.new(|cx| Progress::new(model.clone(), cx));
         window.focus(&editor.focus_handle(cx), cx);
         if let Some(report) = std::env::var_os("TE_STARTUP_REPORT") {
             // 1つ目の呼び出しは描く直前なので、その次で描き終わったと見なす。
@@ -254,6 +257,7 @@ impl Root {
             model,
             editor,
             preview,
+            progress,
             focus: cx.focus_handle(),
             popups: Vec::new(),
             active: None,
@@ -1116,6 +1120,9 @@ impl Root {
                     this.pdf_menu(event.position, cx);
                 }),
             )
+            .when(self.progress.read(cx).place(cx) != Place::Dialog, |d| {
+                d.child(self.progress.clone())
+            })
             .when_some(model.pdf_notice(), |d, notice| {
                 d.child(
                     div()

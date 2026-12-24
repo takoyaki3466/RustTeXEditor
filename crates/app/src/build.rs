@@ -19,13 +19,12 @@ use te_core::texlog;
 
 use crate::model::{Built, Event, Model, revisions};
 use crate::pdf::Pdf;
+use crate::progress::{Place, Stages, Working};
 
 /// 入力が止まってから組むまで。
 const QUIET: Duration = Duration::from_millis(800);
 /// 入力が続いていても、ここまでには組み始める。
 const LONGEST: Duration = Duration::from_secs(3);
-/// 組むのがこれより長いと、更新中であることを出す。
-const NOTICE: Duration = Duration::from_secs(1);
 /// 外での変更を見る間隔。
 const WATCH: Duration = Duration::from_secs(2);
 /// 参照が落ち着くまで、続けて組み直す回数。
@@ -47,6 +46,24 @@ pub(crate) struct Running {
     forced: bool,
     cancel: Arc<AtomicBool>,
     started: Instant,
+    stages: Stages,
+}
+
+/// 前に組んだときの、段階ごとの時間。表示用と出力用を分ける。
+#[derive(Default)]
+pub(crate) struct Past([Vec<Duration>; 2]);
+
+impl Past {
+    /// まだ組んだことがないときの見積もり。
+    fn expect(&self, goal: Goal) -> Vec<Duration> {
+        let output = goal != Goal::Live;
+        let known = &self.0[usize::from(output)];
+        if !known.is_empty() {
+            return known.clone();
+        }
+        let guess: &[u64] = if output { &[3000, 2500, 300] } else { &[3000, 300] };
+        guess.iter().map(|time| Duration::from_millis(*time)).collect()
+    }
 }
 
 /// 入力に合わせた更新の状態。
@@ -104,6 +121,7 @@ fn work(
     texts: Option<BTreeMap<String, Vec<u8>>>,
     output: Option<bool>,
     cancel: &Arc<AtomicBool>,
+    stages: &Stages,
 ) -> Result<Finished, Failure> {
     let text = |error: &dyn std::fmt::Display| Failure::Other(error.to_string());
     let folder = match &texts {
@@ -122,7 +140,15 @@ fn work(
         output::clear(&place).map_err(|_| Failure::Other("作業用のフォルダを使えません".into()))?;
     }
     let finish = || {
-        let outcome = engine::run(&job, cancel).map_err(|error| text(&error))?;
+        let outcome = engine::run_with(&job, cancel, &|program| {
+            stages.begin(match program {
+                "dvipdfmx" => "PDF にしています",
+                name if Some(name) == job.recipe.bibliography.as_deref() => "文献をまとめています",
+                _ => "ページを組んでいます",
+            });
+        });
+        let outcome = outcome.map_err(|error| text(&error))?;
+        stages.begin("仕上げています");
         let mut made = None;
         let mut pdf = None;
         if let Some(path) = &outcome.pdf {
@@ -287,17 +313,20 @@ impl Model {
         self.run += 1;
         let (id, tex) = (self.run, self.settings.tex.clone());
         let cancel = Arc::new(AtomicBool::new(false));
-        self.building =
-            Some(Running { id, goal, forced, cancel: cancel.clone(), started: Instant::now() });
-        let work = cx.background_spawn(async move { work(job, tex, texts, output, &cancel) });
+        let stages = Stages::default();
+        self.building = Some(Running {
+            id,
+            goal,
+            forced,
+            cancel: cancel.clone(),
+            started: Instant::now(),
+            stages: stages.clone(),
+        });
+        let work =
+            cx.background_spawn(async move { work(job, tex, texts, output, &cancel, &stages) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| this.finished(id, goal, result, revisions, cx));
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(NOTICE).await;
-            let _ = this.update(cx, |_, cx| cx.notify());
         })
         .detach();
         cx.notify();
@@ -335,7 +364,13 @@ impl Model {
                     cx.emit(Event::Exported(Err("時間がかかりすぎるため、中止しました".into())));
                 }
             }
-            Ok(finished) => unsettled = self.take(finished, goal, revisions, cx),
+            Ok(finished) => {
+                if finished.pdf.is_some() {
+                    self.past.0[usize::from(goal != Goal::Live)] =
+                        running.stages.times(Instant::now());
+                }
+                unsettled = self.take(finished, goal, revisions, cx);
+            }
         }
         if let Some(forced) = self.live.again.take() {
             self.start(forced || !self.settings.live, cx);
@@ -396,11 +431,27 @@ impl Model {
         self.building.is_some()
     }
 
+    /// 作っているものの進みぐあい。
+    pub fn working(&self) -> Option<Working> {
+        let running = self.building.as_ref()?;
+        let place = match running.goal {
+            Goal::Output => Place::Dialog,
+            _ if running.forced || self.built.is_none() => Place::Card,
+            _ => Place::Edge,
+        };
+        Some(Working {
+            id: running.id,
+            place,
+            started: running.started,
+            stages: running.stages.clone(),
+            past: self.past.expect(running.goal),
+        })
+    }
+
     /// PDF の上に出す、短い知らせ。
     pub fn pdf_notice(&self) -> Option<&'static str> {
         match &self.building {
-            Some(running) if running.goal == Goal::Output => None,
-            Some(running) => (running.started.elapsed() >= NOTICE).then_some("更新中"),
+            Some(_) => None,
             None => (self.is_stale() && self.live.wait.is_none()).then_some("変更前の PDF です"),
         }
     }

@@ -17,7 +17,7 @@ use te_core::rules::{Facts, Profile, Punctuation, Severity};
 use te_core::synctex::{self, Sync};
 use te_core::template::{Library, Package};
 
-use crate::build::{Export, Live, Running};
+use crate::build::{Export, Live, Past, Running};
 use crate::pdf::Pdf;
 use crate::settings::{Last, Paths, Settings};
 
@@ -67,6 +67,7 @@ pub struct Model {
     pub(crate) building: Option<Running>,
     pub(crate) live: Live,
     pub export: Export,
+    pub(crate) past: Past,
     /// 出力を始める前に見せた問題と、上書きしてよいと答えたか。
     pub(crate) warned: Vec<Diagnostic>,
     pub(crate) overwrite: bool,
@@ -106,6 +107,7 @@ impl Model {
             building: None,
             live: Live::default(),
             export: Export::Idle,
+            past: Past::default(),
             warned: Vec::new(),
             overwrite: false,
             log: String::new(),
@@ -154,6 +156,7 @@ impl Model {
                 self.notice = None;
                 self.forget_change();
                 self.log.clear();
+                self.past = Past::default();
                 self.project = Some(project);
                 self.load_template();
                 self.check();

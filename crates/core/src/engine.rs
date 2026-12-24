@@ -224,6 +224,15 @@ const MAX_OUTPUT: u64 = 8 * 1024 * 1024;
 
 /// 組む。時間がかかるので、画面とは別のスレッドで呼ぶこと。
 pub fn run(job: &Job, cancel: &Arc<AtomicBool>) -> Result<Outcome, RunError> {
+    run_with(job, cancel, &|_| {})
+}
+
+/// プログラムを動かす前に、毎回その名前を `begin` に渡す。
+pub fn run_with(
+    job: &Job,
+    cancel: &Arc<AtomicBool>,
+    begin: &dyn Fn(&str),
+) -> Result<Outcome, RunError> {
     let recipe = &job.recipe;
     for name in recipe.programs().into_iter().chain(recipe.bibliography.as_deref()) {
         if !is_allowed_program(name) {
@@ -255,7 +264,7 @@ pub fn run(job: &Job, cancel: &Arc<AtomicBool>) -> Result<Outcome, RunError> {
     let relative = format!("{DATA}/build");
 
     let mut outcome = Outcome::default();
-    let runner = Runner { job, folder: &root_folder, cancel, started };
+    let runner = Runner { job, folder: &root_folder, cancel, started, begin };
     let intermediate = made(if recipe.driver.is_some() { "dvi" } else { "pdf" });
     // 前に作ったものを、今回の成功と取り違えないようにする。
     for path in [&intermediate, &made("pdf")] {
@@ -367,6 +376,7 @@ struct Runner<'a> {
     folder: &'a Path,
     cancel: &'a AtomicBool,
     started: Instant,
+    begin: &'a dyn Fn(&str),
 }
 
 impl Runner<'_> {
@@ -377,6 +387,7 @@ impl Runner<'_> {
             .tools
             .get(program)
             .ok_or_else(|| RunError::Missing(vec![program.to_owned()]))?;
+        (self.begin)(program);
         let mut command = Command::new(path);
         command
             .args(arguments)

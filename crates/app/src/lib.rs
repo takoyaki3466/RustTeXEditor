@@ -8,6 +8,7 @@ pub mod logger;
 pub mod model;
 pub mod pdf;
 pub mod preview;
+pub mod progress;
 pub mod settings;
 pub mod system;
 pub mod theme;
