@@ -647,6 +647,35 @@ async fn new(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
     assert_eq!(notice.as_deref(), Some("ここに入れられるのは画像だけです"));
     assert_eq!(driver.text("report.tex", cx), text);
 
+    // TeX が下のフォルダにある配布物から作っても、選んだフォルダが文書になり、設定も付く。
+    let deep = folder.join("深い配布");
+    std::fs::create_dir_all(deep.join("tex")).unwrap();
+    std::fs::create_dir_all(deep.join("資料")).unwrap();
+    std::fs::write(deep.join("tex/m.tex"), te_core::create::BLANK).unwrap();
+    std::fs::write(deep.join("資料/読んで.txt"), "x").unwrap();
+    driver.with(cx, |root, _, cx| root.import(deep, cx));
+    until("取り込みが終わる", 20, cx, |cx| {
+        driver.with(cx, |root, _, _| root.package_name() == Some("深い配布"))
+    })
+    .await;
+    driver.with(cx, |root, _, cx| root.approve(cx));
+    let deep = place.join("深い文書");
+    std::fs::create_dir(&deep).unwrap();
+    driver.with(cx, |root, window, cx| {
+        root.create_from_detail(window, cx);
+        root.create_in(deep.clone(), cx);
+        root.run_create(cx);
+        assert_eq!(root.create_message(), None);
+    });
+    driver.model(cx, |model, _| {
+        let project = model.project.as_ref().unwrap();
+        assert!(project.folder.ends_with("深い文書"), "{}", project.folder.display());
+        assert_eq!(project.root(), Some("tex/m.tex"));
+        assert!(model.package.is_some(), "テンプレートが付いていない");
+        assert_eq!(model.current, "tex/m.tex");
+    });
+    pause(cx, 300).await;
+
     // 最初に読むファイルが下のフォルダにあれば、画像も PDF もその隣に置く。
     let inner = folder.join("入れ子");
     std::fs::create_dir_all(inner.join("tex")).unwrap();

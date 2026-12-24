@@ -569,8 +569,8 @@ fn trial(
     folder: &std::path::Path,
     tex: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    let root = package.create_document(folder).map_err(|error| error.to_string())?;
-    let project = Project::open(&root).map_err(|error| error.to_string())?;
+    package.create_document(folder).map_err(|error| error.to_string())?;
+    let project = Project::open(folder).map_err(|error| error.to_string())?;
     let recipe = package.recipe(None).ok_or("使う TeX がわかりません")?;
     let root = project.root().ok_or("最初に読むファイルがわかりません")?.to_owned();
     let job = Job {

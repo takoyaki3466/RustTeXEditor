@@ -198,7 +198,7 @@ impl Model {
         }
         let (Some(project), Some(package)) = (&self.project, &self.package) else { return };
         for (path, file) in &project.files {
-            let bytes = std::fs::read(package.original().join(path));
+            let bytes = std::fs::read(package.original_of(path));
             if let Some(text) = bytes.ok().and_then(|b| file.document.encoding().decode(&b)) {
                 self.originals.insert(path.clone(), text);
             }

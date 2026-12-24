@@ -266,6 +266,15 @@ impl Package {
         self.folder.join("original")
     }
 
+    /// 文書の `path` の元になった原本。
+    pub fn original_of(&self, path: &str) -> PathBuf {
+        let same = self.original().join(path);
+        if same.is_file() {
+            return same;
+        }
+        self.original().join(document_base(self.provenance.original.keys()) + path)
+    }
+
     /// 原本がそろっていて、文書を作れる。
     pub fn has_original(&self) -> bool {
         !self.provenance.original.is_empty()
@@ -320,7 +329,12 @@ impl Package {
         if !self.has_original() {
             return Err(io::Error::other("原本を取り込んでいません"));
         }
-        let root = self.manifest.roots.first().cloned();
+        let base = document_base(self.provenance.original.keys());
+        let inside = |path: &str| path.strip_prefix(base.as_str()).map(str::to_owned);
+        let root = self.manifest.roots.first().map(|root| {
+            inside(root).ok_or_else(|| io::Error::other("最初に読むファイルが原本にありません"))
+        });
+        let root = root.transpose()?;
         create::within(target, |made| {
             for path in self.provenance.original.keys() {
                 let path =
@@ -329,8 +343,9 @@ impl Package {
                 if path.split('/').next() == Some(project::DATA) {
                     continue;
                 }
+                let Some(name) = inside(&path) else { continue };
                 let mut from = fs::File::open(self.original().join(&path))?;
-                made.file(&target.join(&path), &mut from)?;
+                made.file(&target.join(name), &mut from)?;
             }
             made.settings(&project::Settings {
                 root: root.clone(),
@@ -948,6 +963,32 @@ pub(crate) fn store_original(folder: &Path, path: &str, bytes: &[u8]) -> io::Res
     fs::set_permissions(&path, permissions)
 }
 
+/// 文書の中身が始まるところ（空か、`/` で終わる）。選んだフォルダの直下に置くために外す。
+fn document_base<'a>(paths: impl Iterator<Item = &'a String> + Clone) -> String {
+    let mut base = String::new();
+    loop {
+        let has = |name: &str| paths.clone().any(|path| *path == format!("{base}{name}"));
+        // このアプリのテンプレートをフォルダごと取り込んだものは、原本だけが文書になる。
+        if has("manifest.toml") && has("provenance.toml") {
+            let original = format!("{base}original/");
+            if paths.clone().any(|path| path.starts_with(&original)) {
+                base = original;
+                continue;
+            }
+        }
+        // 全体を包んでいるだけのフォルダは外す。
+        let mut inner = paths.clone().filter_map(|path| path.strip_prefix(base.as_str()));
+        let Some((first, _)) = inner.next().and_then(|path| path.split_once('/')) else {
+            return base;
+        };
+        let wrapper = format!("{first}/");
+        if !inner.all(|path| path.starts_with(&wrapper)) {
+            return base;
+        }
+        base += &wrapper;
+    }
+}
+
 fn name_of(path: &Path) -> String {
     path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -1321,6 +1362,38 @@ pub(crate) mod tests {
         assert!(package.changed_originals().is_empty());
         assert!(package.create_document(&target).is_err(), "同じ名前のファイルがあれば作らない");
         assert_eq!(Project::open(&target).unwrap().settings.template, Some(package.key()));
+        make_writable(&folder.0);
+    }
+
+    #[test]
+    fn documents_start_at_the_chosen_folder() {
+        let base = |paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
+            document_base(paths.iter())
+        };
+        assert_eq!(base(&["main.tex", "figures/a.png"]), "");
+        assert_eq!(base(&["tex/main.tex", "bib/a.bib"]), "");
+        assert_eq!(base(&["a/b/main.tex", "a/b/sub/c.tex"]), "a/b/");
+        let package = ["1/manifest.toml", "1/provenance.toml", "1/rules/a.toml"];
+        assert_eq!(base(&[&package[..], &["1/original/main.tex"]].concat()), "1/original/");
+
+        // アプリのテンプレートを、フォルダごと取り込んだとき。
+        let folder = Folder::new(&[
+            ("src/1/manifest.toml", b"x"),
+            ("src/1/provenance.toml", b"x"),
+            ("src/1/original/main.tex", MAIN.as_bytes()),
+            ("src/1/original/sub/a.txt", b"a"),
+        ]);
+        let package = library(&folder).import(&folder.0.join("src"), 1).unwrap();
+        assert_eq!(package.manifest.roots, ["1/original/main.tex"]);
+        let target = folder.0.join("doc");
+        assert_eq!(package.create_document(&target).unwrap(), target.join("main.tex"));
+        assert!(target.join("sub/a.txt").is_file());
+        assert!(!target.join("1").exists());
+        assert_eq!(fs::read_to_string(package.original_of("main.tex")).unwrap(), MAIN);
+        let project = Project::open(&target).unwrap();
+        assert_eq!(project.root(), Some("main.tex"));
+        assert_eq!(project.settings.template, Some(package.key()));
         make_writable(&folder.0);
     }
 

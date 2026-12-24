@@ -107,7 +107,7 @@ impl Root {
             Some(package) => package.create_document(&target),
             None => create::blank(&target),
         };
-        let root = made.map_err(|error| {
+        made.map_err(|error| {
             log::error!("文書を作れない: {error}");
             match error.raw_os_error() {
                 Some(_) => "この場所には作れません".to_owned(),
@@ -119,7 +119,8 @@ impl Root {
         // すぐに書き始められるように、前に閉じたときの画面は戻さない。
         self.view.clear();
         self.model.update(cx, |model, cx| {
-            model.open(&root, cx);
+            // TeX が下のフォルダにあっても、作った設定が使われるように、フォルダを開く。
+            model.open(&target, cx);
             // 開けなかったときは、前の文書のままになっている。
             let same = |project: &te_core::project::Project| {
                 let opened = project.folder.canonicalize().ok();
