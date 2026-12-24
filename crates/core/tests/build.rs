@@ -103,3 +103,81 @@ fn a_blank_document_becomes_a_pdf() {
     assert!(outcome.success(), "{}", outcome.log);
     assert!(fs::read(outcome.pdf.unwrap()).unwrap().starts_with(b"%PDF"));
 }
+
+/// pLaTeX は画像の大きさを自分で読めない。外部の実行を許さなくても、画像が入る。
+#[test]
+fn pictures_work_without_shell_escape() {
+    let tools = Toolchain::detect(None);
+    if ["platex", "dvipdfmx", "extractbb"].iter().any(|name| tools.get(name).is_none()) {
+        return println!("platex がないため飛ばす");
+    }
+    let folder = Folder::new("pictures");
+    let figures = folder.0.join("figures");
+    fs::create_dir_all(&figures).unwrap();
+    let sample =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../app/tests/fixture/figures/other.png");
+    for name in ["a.png", "写真 1.png"] {
+        fs::copy(&sample, figures.join(name)).unwrap();
+    }
+    let text = "\\documentclass{jarticle}\n\\usepackage[dvipdfmx]{graphicx}\n\\begin{document}\n\
+        \\includegraphics{figures/a}\n\\includegraphics[width=3cm]{figures/写真 1.png}\n\
+        \\end{document}\n";
+    fs::write(folder.0.join("main.tex"), text).unwrap();
+    let run = |quick| {
+        let recipe = Recipe::new("platex");
+        assert!(!recipe.shell_escape);
+        let (folder, root) = (folder.0.clone(), "main.tex".into());
+        let job = Job { folder, root, recipe, tools: tools.clone(), quick };
+        engine::run(&job, &Arc::default()).unwrap()
+    };
+    let engines =
+        |outcome: &Outcome| outcome.steps.iter().filter(|step| step.program == "platex").count();
+    let first = run(true);
+    assert!(first.success(), "{}", first.log);
+    assert_eq!(engines(&first), 2);
+    let again = run(true);
+    assert!(again.success(), "{}", again.log);
+    assert_eq!(engines(&again), 1, "調べた大きさを使い回していない");
+    let size = folder.0.join(".texeditor/build/figures/a.xbb");
+    let old = fs::read_to_string(&size).unwrap();
+    assert!(old.contains("0 0 320 180"), "{old}");
+    let left: Vec<_> = fs::read_dir(&figures).unwrap().collect();
+    assert_eq!(left.len(), 2, "文書のフォルダに書いた");
+
+    // 同じ名前の画像に替えると、大きさも替わる。
+    let mut bytes = fs::read(&sample).unwrap();
+    // IHDR の幅と CRC。
+    bytes[16..20].copy_from_slice(&160u32.to_be_bytes());
+    let mut check = flate2::Crc::new();
+    check.update(&bytes[12..29]);
+    bytes[29..33].copy_from_slice(&check.sum().to_be_bytes());
+    fs::write(figures.join("a.png"), bytes).unwrap();
+    run(true);
+    let new = fs::read_to_string(&size).unwrap();
+    assert!(new.contains("0 0 160 180"), "{new}");
+
+    // 拡張子だけが違う画像があっても、書いたほうの大きさになる。
+    fs::rename(figures.join("a.png"), figures.join("a.bmp")).unwrap();
+    fs::copy(&sample, figures.join("a.png")).unwrap();
+    let exact = text.replace("figures/a}", "figures/a.png}");
+    fs::write(folder.0.join("main.tex"), &exact).unwrap();
+    assert!(run(true).success());
+    assert!(fs::read_to_string(&size).unwrap().contains("0 0 320 180"));
+    fs::remove_file(figures.join("a.bmp")).unwrap();
+
+    // 下のフォルダの TeX から、上の画像を読む。
+    fs::create_dir_all(folder.0.join("tex")).unwrap();
+    fs::write(folder.0.join("tex/up.tex"), text.replace("{figures/", "{../figures/")).unwrap();
+    let recipe = Recipe::new("platex");
+    let (place, root) = (folder.0.clone(), "tex/up.tex".into());
+    let job = Job { folder: place, root, recipe, tools: tools.clone(), quick: true };
+    for runs in [2, 1] {
+        let up = engine::run(&job, &Arc::default()).unwrap();
+        assert!(up.success(), "{}", up.log);
+        assert_eq!(engines(&up), runs);
+    }
+
+    // 読めない画像は、これまでどおりエラーになる。
+    fs::write(figures.join("a.png"), "x").unwrap();
+    assert!(!run(false).success());
+}

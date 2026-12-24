@@ -9,13 +9,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::project::{DATA, digest};
+use crate::project::{self, DATA, digest};
 
 /// 文書を組むエンジン。
 pub const ENGINES: &[&str] = &["lualatex", "xelatex", "pdflatex", "platex", "uplatex", "tectonic"];
 /// 途中の工程で動かしてよいもの。
 pub const TOOLS: &[&str] =
     &["dvipdfmx", "pbibtex", "upbibtex", "bibtex", "biber", "mendex", "upmendex", "makeindex"];
+/// 画像の大きさを調べるもの。このアプリだけが使い、テンプレートからは選べない。
+const MEASURE: &str = "extractbb";
 
 pub fn is_allowed_program(name: &str) -> bool {
     ENGINES.contains(&name) || TOOLS.contains(&name)
@@ -130,7 +132,7 @@ impl Toolchain {
             }
         }
         let mut programs = BTreeMap::new();
-        for name in ENGINES.iter().chain(TOOLS) {
+        for name in ENGINES.iter().chain(TOOLS).chain([&MEASURE]) {
             let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
             if let Some(found) =
                 folders.iter().map(|folder| folder.join(&file)).find(|path| path.is_file())
@@ -303,8 +305,19 @@ pub fn run_with(
     let limit =
         if recipe.engine == "tectonic" || job.quick { 1 } else { recipe.max_runs.clamp(1, 8) };
     let mut good = false;
-    for _ in 0..limit {
-        let step = runner.run(&recipe.engine, &arguments)?;
+    forget_sizes(&root_folder, &build);
+    for number in 0..limit {
+        let mut step = runner.run(&recipe.engine, &arguments)?;
+        // DVI を作る TeX は、画像の大きさを自分では読めない。外部の実行を許さずに、調べて渡す。
+        if number == 0
+            && recipe.driver.is_some()
+            && step.code.is_some_and(|code| code != 0)
+            && let Ok(log) = fs::read(made("log"))
+            && runner.measure(&build, &readable(&log))
+        {
+            outcome.steps.push(step);
+            step = runner.run(&recipe.engine, &arguments)?;
+        }
         good = step.code == Some(0);
         let ran = step.code.is_some();
         outcome.steps.push(step);
@@ -392,9 +405,6 @@ impl Runner<'_> {
         command
             .args(arguments)
             .current_dir(self.folder)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             // ログの行を途中で折り返させない。
             .env("max_print_line", "100000")
             .env("error_line", "254")
@@ -410,35 +420,163 @@ impl Runner<'_> {
         for (name, value) in &self.job.recipe.environment {
             command.env(name, value);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            const BELOW_NORMAL: u32 = 0x4000;
-            let priority = if self.job.quick { BELOW_NORMAL } else { 0 };
-            command.creation_flags(CREATE_NO_WINDOW | priority);
-        }
-        let mut child = command.spawn()?;
-        let readers = [
-            child.stdout.take().map(|pipe| collect(Box::new(pipe))),
-            child.stderr.take().map(|pipe| collect(Box::new(pipe))),
-        ];
-        let code = loop {
-            if let Some(status) = child.try_wait()? {
-                break status.code().or(Some(-1));
-            }
-            if self.cancel.load(Ordering::Relaxed) || self.started.elapsed() > TIME_LIMIT {
-                stop(&mut child);
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        };
-        let mut output = Vec::new();
-        for reader in readers.into_iter().flatten() {
-            output.extend(reader.join().unwrap_or_default());
-        }
+        let (code, output) = execute(command, self.job.quick, self.cancel, self.started)?;
         Ok(Step { program: program.to_owned(), code, output: readable(&output) })
     }
+
+    /// ログで大きさがわからないと言われた画像を調べ、TeX が読む所に置く。1つでも置けたら `true`。
+    fn measure(&self, build: &Path, log: &str) -> bool {
+        let Some(program) = self.job.tools.get(MEASURE) else { return false };
+        let mut wanted: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for (name, image) in unmeasured(log) {
+            let image = self.folder.join(image);
+            // TeX は、出力先から見た同じ名前を読む。作業用のフォルダの外には書かない。
+            let (place, name) = match name.strip_prefix("../") {
+                Some(rest) => (build.parent().unwrap_or(build), rest),
+                None => (build, name),
+            };
+            let Some(name) = project::join("", name).filter(|_| !name.contains("..")) else {
+                continue;
+            };
+            let target = with_end(&place.join(name), "xbb");
+            if image.is_file() && !wanted.iter().any(|(_, known)| *known == target) {
+                wanted.push((image, target));
+            }
+        }
+        let (folder, quick, cancel, started) =
+            (self.folder, self.job.quick, self.cancel, self.started);
+        let one = |image: &Path, target: &Path| -> io::Result<()> {
+            let mut command = Command::new(program);
+            // 「-」で始まる名前を、指定と取り違えさせない。
+            let inside = image.strip_prefix(folder).unwrap_or(image);
+            command.arg("-O").arg(Path::new(".").join(inside)).current_dir(folder);
+            let (_, output) = execute(command, quick, cancel, started)?;
+            let output = String::from_utf8_lossy(&output);
+            let size: Vec<_> =
+                output.lines().filter(|line| line.contains("BoundingBox:")).collect();
+            if size.is_empty() {
+                return Err(io::Error::other("大きさがわからない"));
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(target, size.join("\n") + "\n")?;
+            // 画像が替わったことを、更新日時の違いで見分ける。
+            let time = fs::metadata(image)?.modified()?;
+            fs::File::options().write(true).open(target)?.set_modified(time)
+        };
+        let mut placed = false;
+        for group in wanted.chunks(4) {
+            std::thread::scope(|scope| {
+                let works: Vec<_> = group
+                    .iter()
+                    .map(|(image, target)| scope.spawn(|| one(image, target)))
+                    .collect();
+                // 調べられなかったものは、TeX のエラーとしてそのまま伝わる。
+                for work in works {
+                    placed |= matches!(work.join(), Ok(Ok(())));
+                }
+            });
+        }
+        placed
+    }
+}
+
+/// 大きさを調べられる画像。
+const IMAGES: &[&str] = &["pdf", "ai", "png", "jpg", "jpeg", "jp2", "bmp"];
+
+fn with_end(base: &Path, end: &str) -> PathBuf {
+    let mut name = base.as_os_str().to_owned();
+    name.push(".");
+    name.push(end);
+    name.into()
+}
+
+/// 大きさがわからなかった画像の、拡張子のない名前と、ファイルの名前。
+fn unmeasured(log: &str) -> Vec<(&str, &str)> {
+    let mut found = Vec::new();
+    let mut waiting = None;
+    for line in log.lines() {
+        if let Some((_, rest)) = line.split_once("Cannot determine size of graphic in ")
+            && let Some((name, _)) = rest.split_once(".xbb (no BoundingBox)")
+        {
+            waiting = Some(name);
+        } else if let Some(rest) = line.strip_prefix("File: ")
+            && let Some((image, _)) = rest.split_once(" Graphic file (type ")
+            && let Some(name) = waiting.take_if(|name| image.starts_with(*name))
+        {
+            found.push((name, image));
+        }
+    }
+    found
+}
+
+/// 替わったか、なくなった画像の大きさを忘れる。
+fn forget_sizes(folder: &Path, build: &Path) {
+    let time = |path: &Path| fs::metadata(path).and_then(|data| data.modified()).ok();
+    let mut places = vec![(build.to_owned(), folder.to_owned())];
+    // `../` で始まる画像の大きさは、`build` の隣にある。
+    if let Some(data) = build.parent() {
+        places.push((data.to_owned(), folder.join("..")));
+    }
+    while let Some((place, images)) = places.pop() {
+        for entry in fs::read_dir(&place).into_iter().flatten().flatten() {
+            let (path, name) = (entry.path(), entry.file_name());
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                let ours = ["build", "live", "history", "compare"].iter().any(|own| name == *own);
+                if !(ours && Some(place.as_path()) == build.parent()) {
+                    places.push((path, images.join(name)));
+                }
+            } else if path.extension().is_some_and(|end| end == "xbb") {
+                let base = images.join(name).with_extension("");
+                let mut known = IMAGES.iter().map(|end| with_end(&base, end));
+                let image = known.find(|path| path.is_file());
+                // 拡張子だけが違う画像があると、どちらの大きさかわからない。毎回調べ直す。
+                let single = !known.any(|path| path.is_file());
+                if !single || image.and_then(|image| time(&image)) != time(&path) {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+/// 終わるまで待つ。途中で止めたときは、番号が `None` になる。
+fn execute(
+    mut command: Command,
+    quick: bool,
+    cancel: &AtomicBool,
+    started: Instant,
+) -> io::Result<(Option<i32>, Vec<u8>)> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL: u32 = 0x4000;
+        let priority = if quick { BELOW_NORMAL } else { 0 };
+        command.creation_flags(CREATE_NO_WINDOW | priority);
+    }
+    let mut child = command.spawn()?;
+    let readers = [
+        child.stdout.take().map(|pipe| collect(Box::new(pipe))),
+        child.stderr.take().map(|pipe| collect(Box::new(pipe))),
+    ];
+    let code = loop {
+        if let Some(status) = child.try_wait()? {
+            break status.code().or(Some(-1));
+        }
+        if cancel.load(Ordering::Relaxed) || started.elapsed() > TIME_LIMIT {
+            stop(&mut child);
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    let mut output = Vec::new();
+    for reader in readers.into_iter().flatten() {
+        output.extend(reader.join().unwrap_or_default());
+    }
+    Ok((code, output))
 }
 
 fn collect(mut pipe: Box<dyn Read + Send>) -> std::thread::JoinHandle<Vec<u8>> {
