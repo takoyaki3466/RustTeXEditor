@@ -6,18 +6,21 @@ use std::path::Path;
 
 use gpui::{Context, Div, Entity, PathPromptOptions, Window, div, prelude::*, px};
 use te_core::code::{self, Language, Look, Style};
-use te_core::document::{Document, Edit};
+use te_core::document::Edit;
 use te_core::figure::{self, Content, Size};
 use te_core::fixes;
 use te_core::index::Index;
+use te_core::insert::{self, Shape};
 use te_core::outline::{self, Formula};
 use te_core::project::AssetKind;
 use te_core::rules::{Action, CodeBackend, Placement, Punctuation};
 use te_core::url::{self, Entry, Mode};
 
-use super::{Proposal, Root, Side};
+use super::changes::Source;
+use super::popup::{Body, Popup};
+use super::{PAGE, Root};
 use crate::input::TextInput;
-use crate::widgets::{button, input_box, link, segment, segments, switch};
+use crate::widgets::{button, drawing, input_box, link, segment, segments, switch};
 
 pub(super) type Edits = BTreeMap<String, Vec<Edit>>;
 
@@ -51,31 +54,48 @@ pub enum Task {
 }
 
 impl Task {
-    pub(super) const INSERT: [(Self, &'static str); 7] = [
-        (Self::Heading, "見出し"),
-        (Self::Figure, "図"),
-        (Self::Table, "表"),
-        (Self::Formula, "数式"),
-        (Self::Code, "コード"),
-        (Self::Url, "URL"),
-        (Self::Reference, "参照"),
+    pub(super) const INSERT: [(Self, &'static str, &'static str); 7] = [
+        (Self::Figure, "図", drawing::FIGURE),
+        (Self::Table, "表", drawing::TABLE),
+        (Self::Formula, "数式", drawing::FORMULA),
+        (Self::Code, "コード", drawing::CODE),
+        (Self::Url, "URL", drawing::LINK),
+        (Self::Heading, "見出し", drawing::HEADING),
+        (Self::Reference, "参照", drawing::REFERENCE),
     ];
+
+    /// カーソルの位置に新しく入れるもの。
+    pub(super) fn inserts(self) -> bool {
+        Self::INSERT.iter().any(|(task, ..)| *task == self)
+    }
 }
 
 pub struct Form {
     pub(super) title: String,
-    task: Task,
-    file: String,
-    /// 開いたときの本文の番号。変わっていたら、位置がずれている。
-    revision: u64,
-    /// 対象の範囲。新しく入れるときはカーソルの位置。
-    target: Range<usize>,
+    pub(super) task: Task,
     fields: Vec<Field>,
-    error: Option<String>,
+    /// 開いたときの欄の値。
+    initial: Vec<String>,
 }
 
 impl Form {
-    fn text(&self, key: &str, cx: &gpui::App) -> String {
+    pub(super) fn is_filled(&self, cx: &gpui::App) -> bool {
+        values(&self.fields, cx) != self.initial
+    }
+
+    /// 出ている入力欄を、上から順に。
+    pub(super) fn inputs(&self, cx: &gpui::App) -> Vec<gpui::FocusHandle> {
+        self.fields
+            .iter()
+            .filter(|field| self.is_shown(field))
+            .filter_map(|field| match &field.control {
+                Control::Text(input) => Some(gpui::Focusable::focus_handle(input.read(cx), cx)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn text(&self, key: &str, cx: &gpui::App) -> String {
         self.fields
             .iter()
             .find(|field| field.key == key)
@@ -87,7 +107,7 @@ impl Form {
             .unwrap_or_default()
     }
 
-    fn choice(&self, key: &str) -> usize {
+    pub(super) fn choice(&self, key: &str) -> usize {
         self.fields.iter().find(|field| field.key == key).map_or(0, |field| match &field.control {
             Control::Choice(_, at) => *at,
             Control::Switch(on) => usize::from(*on),
@@ -119,6 +139,16 @@ impl Form {
     }
 }
 
+fn values(fields: &[Field], cx: &gpui::App) -> Vec<String> {
+    let value = |field: &Field| match &field.control {
+        Control::Text(input) => input.read(cx).text().to_owned(),
+        Control::Choice(_, at) => at.to_string(),
+        Control::Switch(on) => on.to_string(),
+        Control::List(items, at) => at.and_then(|at| items.get(at).cloned()).unwrap_or_default(),
+    };
+    fields.iter().map(value).collect()
+}
+
 /// 番号を付けて並べた置き方。
 const PLACES: [(Placement, &str); 3] = [
     (Placement::Near, "近くに置く"),
@@ -126,24 +156,12 @@ const PLACES: [(Placement, &str); 3] = [
     (Placement::Fixed, "この位置に固定"),
 ];
 
-const LOOKS: [(Look, &str); 3] =
+pub(super) const LOOKS: [(Look, &str); 3] =
     [(Look::Report, "標準"), (Look::Color, "カラー"), (Look::Mono, "白黒")];
 const SIZES: [&str; 3] = ["small", "footnotesize", "scriptsize"];
 
-fn number(text: &str) -> Option<f32> {
+pub(super) fn number(text: &str) -> Option<f32> {
     text.trim().parse::<f32>().ok().filter(|value| value.is_finite())
-}
-
-/// ブロックを入れる場所。行の途中なら、その行の後ろに入れる。
-fn block_at(document: &Document, at: usize) -> (usize, &'static str) {
-    let line = document.line_of(at);
-    let range = document.line_range(line);
-    let text = document.text();
-    if text[range.clone()].trim().is_empty() || at == range.start {
-        (range.start, "")
-    } else {
-        (range.end, document.newline())
-    }
 }
 
 impl Root {
@@ -166,10 +184,13 @@ impl Root {
         let Some(project) = &model.project else { return };
         let Some(document) = project.document(&model.current) else { return };
         let Some(index) = project.index(&model.current) else { return };
-        let (file, revision) = (model.current.clone(), document.revision());
+        let file = model.current.clone();
         let selection = self.editor.read(cx).selection();
         let length = document.text().len();
-        let mut target = selection.start.min(length)..selection.end.min(length);
+        let selected = selection.start.min(length)..selection.end.min(length);
+        let cursor = selected.start;
+        // 直す対象、または置き換える範囲。なければ、変更を加えるときのカーソルに入れる。
+        let mut target = None;
         let assets = |kind: AssetKind| -> Vec<String> {
             let found = project.assets.iter().filter(|asset| asset.kind == kind);
             let root = project.root().map(|r| r.trim_end_matches(".tex").to_owned() + ".pdf");
@@ -237,6 +258,13 @@ impl Root {
                 }
             }
             Task::EditCode => {
+                let call = index.inputs.iter().find(|call| {
+                    call.name == "lstinputlisting"
+                        && call.span.start <= cursor
+                        && cursor <= call.span.end
+                });
+                let Some(call) = call else { return };
+                target = Some(call.span.clone());
                 title = "コードの見た目".to_owned();
                 fields.push(choice("style", "見た目", &["文書のまま", "言語ごとに決める"], 1));
                 style_fields(&mut fields, &Style::default());
@@ -246,11 +274,11 @@ impl Root {
                 let pasted = self.pasted.take().filter(|span| {
                     text.get(span.clone()).is_some_and(|t| url::only_url(t).is_some())
                 });
-                let known = pasted.clone().unwrap_or(target.clone());
+                let known = pasted.unwrap_or(selected.clone());
                 let value =
                     text.get(known.clone()).and_then(url::only_url).unwrap_or("").to_owned();
                 if !value.is_empty() {
-                    target = known;
+                    target = Some(known);
                 }
                 fields.push(Self::field("url", "URL", &value, "https://", window, cx));
                 fields.push(Field {
@@ -312,10 +340,10 @@ impl Root {
                 fields.push(choice("level", "階層", &["1", "2", "3"], 0));
             }
             Task::EditHeading => {
-                let Some(at) = heading_at(&index, target.start) else { return };
+                let Some(at) = heading_at(&index, cursor) else { return };
                 title = "見出しを編集".to_owned();
                 let heading = &index.headings[at];
-                target = heading.span.clone();
+                target = Some(heading.span.clone());
                 fields.push(Self::field(
                     "title",
                     "見出し",
@@ -328,14 +356,15 @@ impl Root {
                 fields.push(toggle("delete", "見出しを消す", false));
             }
             Task::EditFloat => {
-                let Some(at) = self.float_at(&index, target.start, cx) else { return };
+                let Some(at) = self.float_at(&index, cursor, cx) else { return };
                 let environment = &index.environments[at];
-                target = environment.span.clone();
+                let span = environment.span.clone();
+                target = Some(span.clone());
                 let is_table = project.syntax().tables.contains(&environment.name);
                 title =
                     if is_table { "題と置き方".to_owned() } else { "図を編集".to_owned() };
                 let inside =
-                    |span: &Range<usize>| target.start <= span.start && span.end <= target.end;
+                    |inner: &Range<usize>| span.start <= inner.start && inner.end <= span.end;
                 if figure::content(&index, environment) == Content::Image
                     && let Some(image) = index.images.iter().find(|call| inside(&call.span))
                 {
@@ -412,21 +441,15 @@ impl Root {
                         usize::from(now == Some(Punctuation::Kuten)),
                     ));
                 }
-                let whole = target.is_empty();
-                if !whole {
+                if !selected.is_empty() {
+                    target = Some(selected);
                     fields.push(choice("range", "範囲", &["選んだ部分", "文書全体"], 0));
                 }
             }
         }
-        let first = fields.iter().find_map(|field| match &field.control {
-            Control::Text(input) => Some(gpui::Focusable::focus_handle(input.read(cx), cx)),
-            _ => None,
-        });
-        if let Some(first) = first {
-            window.focus(&first, cx);
-        }
-        let form = Form { title, task, file, revision, target, fields, error: None };
-        self.go_to(Side::Form(form), cx);
+        let initial = values(&fields, cx);
+        let form = Form { title, task, fields, initial };
+        self.open_popup(Body::Form(form), target.map(|span| (file, span)), cx);
     }
 
     /// カーソルを囲む図か表。
@@ -438,127 +461,127 @@ impl Root {
         })
     }
 
-    pub(super) fn render_form(&self, form: &Form, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_form(&self, popup: &Popup, form: &Form, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let mut rows = Vec::new();
         for (number, field) in form.fields.iter().enumerate() {
             if !form.is_shown(field) {
                 continue;
             }
-            let control = match &field.control {
-                Control::Text(input) => input_box(input, &theme, cx).into_any_element(),
-                Control::Choice(options, at) => segments(&theme)
-                    .flex_wrap()
-                    .children(options.iter().enumerate().map(|(choice, name)| {
-                        segment(
-                            ("choice", number * 100 + choice),
-                            name.clone(),
-                            choice == *at,
-                            &theme,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_field(number, choice, cx);
-                        }))
-                    }))
-                    .into_any_element(),
-                Control::Switch(on) => switch(("switch", number), field.label, *on, &theme)
-                    .on_click(cx.listener({
-                        let next = usize::from(!on);
-                        move |this, _, _, cx| this.set_field(number, next, cx)
-                    }))
-                    .into_any_element(),
-                Control::List(items, at) => {
-                    let hover = theme.ink(0.05);
-                    let rows = items.iter().enumerate().map(|(choice, name)| {
-                        let on = Some(choice) == *at;
-                        div()
-                            .id(("item", number * 10_000 + choice))
-                            .role(gpui::Role::RadioButton)
-                            .aria_label(name.clone())
-                            .aria_selected(on)
-                            .flex_none()
-                            .h(px(30.))
-                            .px(px(10.))
-                            .rounded(px(8.))
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .when(on, |d| d.bg(theme.ink(0.08)))
-                            .when(!on, |d| d.hover(move |style| style.bg(hover)))
-                            .child(div().min_w_0().truncate().child(name.clone()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_field(number, choice, cx);
-                            }))
-                    });
-                    let list = div()
-                        .id(("list", number))
-                        .max_h(px(200.))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .children(rows);
-                    let pick = matches!(form.task, Task::Figure | Task::Code);
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(list)
-                        .when(pick, |d| {
-                            d.child(
-                                div()
-                                    .px(px(10.))
-                                    .py(px(4.))
-                                    .child(link("pick", "ほかのファイルを選ぶ", &theme).on_click(
-                                        cx.listener(|this, _, _, cx| this.pick_file(cx)),
-                                    )),
+            let control =
+                match &field.control {
+                    Control::Text(input) => input_box(input, &theme, cx).into_any_element(),
+                    Control::Choice(options, at) => segments(&theme)
+                        .children(options.iter().enumerate().map(|(choice, name)| {
+                            segment(
+                                ("choice", number * 100 + choice),
+                                name.clone(),
+                                choice == *at,
+                                &theme,
                             )
-                        })
-                        .into_any_element()
-                }
-            };
+                            .on_click(Self::act(
+                                popup,
+                                cx,
+                                move |this, _, cx| {
+                                    this.set_field(number, choice, cx);
+                                },
+                            ))
+                        }))
+                        .into_any_element(),
+                    Control::Switch(on) => switch(("switch", number), field.label, *on, &theme)
+                        .on_click(Self::act(popup, cx, {
+                            let next = usize::from(!on);
+                            move |this, _, cx| this.set_field(number, next, cx)
+                        }))
+                        .into_any_element(),
+                    Control::List(items, at) => {
+                        let hover = theme.ink(0.05);
+                        let rows = items.iter().enumerate().map(|(choice, name)| {
+                            let on = Some(choice) == *at;
+                            div()
+                                .id(("item", number * 10_000 + choice))
+                                .role(gpui::Role::RadioButton)
+                                .aria_label(name.clone())
+                                .aria_selected(on)
+                                .flex_none()
+                                .h(px(30.))
+                                .px(px(10.))
+                                .rounded(px(8.))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .when(on, |d| d.bg(theme.ink(0.08)))
+                                .when(!on, |d| d.hover(move |style| style.bg(hover)))
+                                .child(div().min_w_0().truncate().child(name.clone()))
+                                .on_click(Self::act(popup, cx, move |this, _, cx| {
+                                    this.set_field(number, choice, cx);
+                                }))
+                        });
+                        // 最初は8つまで。選んだものは、続きにあっても見えるようにする。
+                        let shown = (popup.limit - PAGE + 8).max(at.map_or(0, |at| at + 1));
+                        let list = div()
+                            .flex()
+                            .flex_col()
+                            .children(rows.take(shown))
+                            .when(items.len() > shown, |d| d.child(self.more(popup, cx)));
+                        let pick = matches!(form.task, Task::Figure | Task::Code);
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(list)
+                            .when(pick, |d| {
+                                d.child(div().px(px(10.)).py(px(4.)).child(
+                                    link("pick", "ほかのファイルを選ぶ", &theme).on_click(
+                                        Self::act(popup, cx, |this, _, cx| this.pick_file(cx)),
+                                    ),
+                                ))
+                            })
+                            .into_any_element()
+                    }
+                };
             rows.push(
                 div()
                     .flex_none()
                     .flex()
                     .items_start()
                     .gap(px(12.))
-                    .child(div().flex_none().w(px(104.)).pt(px(6.)).child(field.label))
+                    .child(div().flex_none().w(px(92.)).pt(px(6.)).child(field.label))
                     .child(control),
             );
         }
-        self.panel(form.title.clone(), cx)
-            .child(
-                div()
-                    .id("fields")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .children(rows)
-                    .children(form.error.clone().map(|e| div().text_color(theme.danger).child(e))),
-            )
-            .child(
-                div().flex().justify_end().child(
-                    button("confirm", "変更を確認", true, &theme)
-                        .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
-                ),
-            )
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .children(self.form_look(popup, form, cx))
+            .child(div().px(px(12.)).flex().flex_col().gap(px(12.)).children(rows))
+            .child(self.footer(popup).child(
+                button("confirm", "変更を確認", false, &theme).on_click(Self::act(
+                    popup,
+                    cx,
+                    |this, _, cx| this.submit(cx),
+                )),
+            ))
+    }
+
+    fn form(&self) -> Option<&Form> {
+        match &self.active()?.body {
+            Body::Form(form) => Some(form),
+            _ => None,
+        }
+    }
+
+    fn form_mut(&mut self) -> Option<&mut Form> {
+        match &mut self.active_mut()?.body {
+            Body::Form(form) => Some(form),
+            _ => None,
+        }
     }
 
     /// 隣の入力欄へ移る。
     pub(super) fn next_field(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let Side::Form(form) = &self.side else { return };
-        let inputs: Vec<_> = form
-            .fields
-            .iter()
-            .filter(|field| form.is_shown(field))
-            .filter_map(|field| match &field.control {
-                Control::Text(input) => Some(gpui::Focusable::focus_handle(input.read(cx), cx)),
-                _ => None,
-            })
-            .collect();
+        let Some(form) = self.form() else { return };
+        let inputs = form.inputs(cx);
         if let Some(at) = inputs.iter().position(|focus| focus.is_focused(window)) {
             let next = (at as isize + step).rem_euclid(inputs.len() as isize) as usize;
             window.focus(&inputs[next], cx);
@@ -574,7 +597,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Side::Form(form) = &mut self.side else { panic!("入力欄が出ていない") };
+        let form = self.form_mut().expect("入力欄が出ていない");
         let field = form.fields.iter_mut().find(|field| field.key == key).expect("欄がない");
         match &mut field.control {
             Control::Text(input) => input.update(cx, |input, cx| input.set_text(value, window, cx)),
@@ -589,14 +612,8 @@ impl Root {
         cx.notify();
     }
 
-    #[doc(hidden)]
-    pub fn form_error(&self) -> Option<&str> {
-        let Side::Form(form) = &self.side else { return None };
-        form.error.as_deref()
-    }
-
     pub(super) fn set_field(&mut self, number: usize, value: usize, cx: &mut Context<Self>) {
-        if let Side::Form(form) = &mut self.side
+        if let Some(form) = self.form_mut()
             && let Some(field) = form.fields.get_mut(number)
         {
             match &mut field.control {
@@ -605,13 +622,16 @@ impl Root {
                 Control::List(_, at) => *at = Some(value),
                 Control::Text(_) => {}
             }
-            form.error = None;
+        }
+        if let Some(popup) = self.active_mut() {
+            popup.message = None;
         }
         cx.notify();
     }
 
     /// 文書のフォルダの外のファイルは、中へ写してから使う。
     fn pick_file(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.active().map(|popup| popup.id) else { return };
         let answer = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -621,13 +641,17 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = answer.await else { return };
             let Some(path) = paths.first().cloned() else { return };
-            let _ = this.update(cx, |this, cx| this.add_file(&path, cx));
+            let _ = this.update(cx, |this, cx| {
+                if this.resume(id) {
+                    this.add_file(&path, cx);
+                }
+            });
         })
         .detach();
     }
 
     pub fn add_file(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let Side::Form(form) = &self.side else { return };
+        let Some(form) = self.form() else { return };
         let name = if form.task == Task::Figure { "figure" } else { "code" };
         let added = self.model.update(cx, |model, cx| {
             let project = model.project.as_mut()?;
@@ -645,7 +669,7 @@ impl Root {
                 }
             }
         });
-        if let (Some(added), Side::Form(form)) = (added, &mut self.side) {
+        if let (Some(added), Some(form)) = (added, self.form_mut()) {
             for field in &mut form.fields {
                 if let ("file", Control::List(items, at)) = (field.key, &mut field.control) {
                     let known = items.iter().position(|item| *item == added);
@@ -660,35 +684,26 @@ impl Root {
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
-        let Side::Form(form) = &self.side else { return };
-        let current = self.model.read(cx).project.as_ref().and_then(|p| p.document(&form.file));
-        let moved = current.is_none_or(|document| document.revision() != form.revision);
-        let result = if moved {
-            Err("ソースが変わりました。もう一度開いてください".to_owned())
-        } else {
-            self.edits_of(form, cx)
-        };
-        match result {
-            Ok(edits) => {
-                let title = form.title.clone();
-                self.propose(Proposal::new(title, edits), true, cx);
-            }
-            Err(message) => {
-                if let Side::Form(form) = &mut self.side {
-                    form.error = Some(message);
-                }
-                cx.notify();
-            }
-        }
+        self.propose(Source::Body, cx);
     }
 
-    fn edits_of(&self, form: &Form, cx: &gpui::App) -> Result<Edits, String> {
+    pub(super) fn edits_of(
+        &self,
+        popup: &Popup,
+        form: &Form,
+        cx: &gpui::App,
+    ) -> Result<Edits, String> {
         let model = self.model.read(cx);
         let project = model.project.as_ref().ok_or("文書がありません")?;
-        let document = project.document(&form.file).ok_or("文書がありません")?;
-        let index = project.index(&form.file).ok_or("文書がありません")?;
+        let (file, target) = match &popup.pin {
+            Some(_) => self.target_of(popup, cx).ok_or("対象がソースからなくなりました")?,
+            None => (model.current.clone(), model.cursor..model.cursor),
+        };
+        let document = project.document(&file).ok_or("文書がありません")?;
+        let index = project.index(&file).ok_or("文書がありません")?;
         let (text, newline) = (document.text(), document.newline());
-        let at = form.target.start;
+        let at = target.start;
+        let place = |shape| insert::check(document, &index, at, shape);
         let labels: Vec<String> = project
             .files
             .keys()
@@ -698,9 +713,9 @@ impl Root {
         let mut edits: Vec<Edit> = Vec::new();
         let mut packages: Vec<String> = Vec::new();
         let mut elsewhere: Edits = BTreeMap::new();
-        let block = |body: String| {
-            let (at, lead) = block_at(document, at);
-            Edit::insert(at, format!("{lead}{body}"))
+        let block = |body: String| -> Result<Edit, &'static str> {
+            place(Shape::Block)?;
+            Ok(insert::block(document, at, &body))
         };
         let caption = form.text("caption", cx);
         outline::check_text(&caption)?;
@@ -728,7 +743,7 @@ impl Root {
                 if method == Placement::Barrier {
                     body += &format!("\\FloatBarrier{newline}");
                 }
-                edits.push(block(body));
+                edits.push(block(body)?);
             }
             Task::Table => {
                 let count = |key| {
@@ -756,7 +771,7 @@ impl Root {
                 let (first, second) = if above { (title, grid) } else { (grid, title) };
                 edits.push(block(format!(
                     "\\begin{{table}}[htbp]{newline}  \\centering{newline}{first}{second}\\end{{table}}{newline}"
-                )));
+                ))?);
             }
             Task::Formula => {
                 let kind = [Formula::Inline, Formula::Display, Formula::Numbered, Formula::Aligned]
@@ -772,21 +787,28 @@ impl Root {
                 if kind == Formula::Aligned {
                     packages.push("amsmath".into());
                 }
-                edits.push(if kind == Formula::Inline {
+                edits.push(if place(Shape::InMath).is_ok() {
+                    // 数式の中では、複数行だけが入れ子にできる。
+                    if kind != Formula::Aligned {
+                        return Err("数式の中に入れられるのは「複数行」だけです".into());
+                    }
+                    Edit::insert(at, outline::nested(newline))
+                } else if kind == Formula::Inline {
+                    place(Shape::Inline)?;
                     Edit::insert(at, body)
                 } else {
-                    block(body)
+                    block(body)?
                 });
             }
             Task::Code => {
-                let file = form.text("file", cx);
-                if file.is_empty() {
+                let path = form.text("file", cx);
+                if path.is_empty() {
                     return Err("ファイルを選んでください".into());
                 }
                 let lines = lines_of(&form.text("lines", cx))?;
                 let (backend, outside) = code_rule(&model.profile, &model.facts);
-                let language = Language::of(&file);
-                let source = std::fs::read(project.folder.join(&file))
+                let language = Language::of(&path);
+                let source = std::fs::read(project.folder.join(&path))
                     .map_err(|_| "ファイルを読めません")?;
                 let source =
                     String::from_utf8(source).map_err(|_| "UTF-8 のファイルだけ載せられます")?;
@@ -797,15 +819,15 @@ impl Root {
                 let styled = backend == CodeBackend::Listings && form.choice("style") == 1;
                 let style = if styled { code::style_name(language) } else { String::new() };
                 let body = if outside && form.choice("copy") == 0 {
-                    code::external(backend, &file, language, &lines, &style)
+                    code::external(backend, &path, language, &lines, &style)
                 } else {
-                    code::copied(backend, &file, language, &lines, &source, newline)?
+                    code::copied(backend, &path, language, &lines, &source, newline)?
                 };
                 let body = if caption.is_empty() {
                     format!("{body}{newline}")
                 } else {
                     let above = fixes::caption_above(&model.profile, &model.facts, "figure", false);
-                    let label = figure::free_label("fig", &file, &labels);
+                    let label = figure::free_label("fig", &path, &labels);
                     let title = format!("  \\caption{{{caption}}}\\label{{{label}}}{newline}");
                     let (first, second) = if above {
                         (title, format!("  {body}{newline}"))
@@ -816,22 +838,27 @@ impl Root {
                         "\\begin{{figure}}[htbp]{newline}{first}{second}\\end{{figure}}{newline}"
                     )
                 };
-                edits.push(block(body));
+                edits.push(block(body)?);
                 packages.push(
                     if backend == CodeBackend::Listings { "listings" } else { "minted" }.into(),
                 );
                 if styled {
-                    self.style_edit(form, language, &mut elsewhere, &mut edits, &mut packages, cx)?;
+                    self.style_edit(
+                        form,
+                        &file,
+                        language,
+                        &mut elsewhere,
+                        &mut edits,
+                        &mut packages,
+                        cx,
+                    )?;
                 }
             }
             Task::EditCode => {
-                let span = &form.target;
                 let call = index
                     .inputs
                     .iter()
-                    .find(|call| call.span.start <= span.start && span.start <= call.span.end);
-                let call = call
-                    .filter(|call| call.name == "lstinputlisting")
+                    .find(|call| call.span == target && call.name == "lstinputlisting")
                     .ok_or("このコードの見た目は、ソースで変えてください")?;
                 let path = call
                     .required(0)
@@ -848,7 +875,15 @@ impl Root {
                     .collect();
                 if form.choice("style") == 1 {
                     parts.push(format!("style={name}"));
-                    self.style_edit(form, language, &mut elsewhere, &mut edits, &mut packages, cx)?;
+                    self.style_edit(
+                        form,
+                        &file,
+                        language,
+                        &mut elsewhere,
+                        &mut edits,
+                        &mut packages,
+                        cx,
+                    )?;
                 }
                 let new = parts.join(",");
                 if new != old {
@@ -862,6 +897,7 @@ impl Root {
                 }
             }
             Task::Url => {
+                place(Shape::Inline)?;
                 let written = form.text("url", cx);
                 let end = form.text("end", cx);
                 let address = if !end.is_empty() && written.starts_with(&end) {
@@ -902,26 +938,26 @@ impl Root {
                             })
                         });
                         let list = list.ok_or("参考文献の一覧（thebibliography）がありません")?;
-                        let (Some(target), Some(found)) =
+                        let (Some(listed), Some(found)) =
                             (project.document(&list), project.index(&list))
                         else {
                             return Err("参考文献を読めません".into());
                         };
                         let edit = url::reference(
-                            target.text(),
+                            listed.text(),
                             &found,
-                            target.newline(),
+                            listed.newline(),
                             address,
                             &entry,
                             &command,
                         )?;
-                        if list == form.file {
+                        if list == file {
                             edits.push(edit);
                         } else {
                             elsewhere.entry(list).or_default().push(edit);
                         }
                         edits.push(Edit::new(
-                            form.target.clone(),
+                            target.clone(),
                             format!("\\cite{{{}}}{rest}", entry.key),
                         ));
                         packages.extend(package);
@@ -930,7 +966,7 @@ impl Root {
                         let label = form.text("label", cx);
                         outline::check_text(&label)?;
                         let body = url::text_for(mode, address, &label, &command);
-                        edits.push(Edit::new(form.target.clone(), format!("{body}{rest}")));
+                        edits.push(Edit::new(target.clone(), format!("{body}{rest}")));
                         match mode {
                             Mode::Show => packages.extend(package),
                             Mode::Link => packages.push("hyperref".into()),
@@ -944,6 +980,7 @@ impl Root {
                 if label.is_empty() {
                     return Err("ラベルを選んでください".into());
                 }
+                place(Shape::Reference)?;
                 let command = form.fields.iter().find_map(|field| match &field.control {
                     Control::Choice(names, at) if field.key == "command" => names.get(*at).cloned(),
                     _ => None,
@@ -958,14 +995,14 @@ impl Root {
                 let level = 2 + form.choice("level") as u8;
                 let command = outline::command_for(&index, project.syntax(), level)
                     .ok_or("この階層の見出しがありません")?;
-                let after = heading_at(&index, at);
-                edits.push(outline::insert(text, &index, after, &command, &title, newline)?);
+                outline::check_text(&title)?;
+                edits.push(block(format!("\\{command}{{{title}}}{newline}"))?);
             }
             Task::EditHeading => {
                 let heading = index
                     .headings
                     .iter()
-                    .position(|h| h.span == form.target)
+                    .position(|h| h.span == target)
                     .ok_or("見出しがありません")?;
                 if form.choice("delete") == 1 {
                     edits.push(outline::delete(text, &index, heading));
@@ -985,7 +1022,7 @@ impl Root {
                 }
             }
             Task::EditFloat => {
-                self.float_edits(form, text, &index, &mut edits, &mut packages, cx)?
+                self.float_edits(form, &target, text, &index, &mut edits, &mut packages, cx)?
             }
             Task::Punctuation => {
                 let ruled = model.profile.punctuation(&model.facts).and_then(|(style, _)| style);
@@ -994,11 +1031,10 @@ impl Root {
                 let fix = model.with_rules(|rules| rules.punctuation(style, false)).flatten();
                 let mut all = fix.map(|fix| fix.edits).unwrap_or_default();
                 if form.has("range") && form.choice("range") == 0 {
-                    all.retain(|path, _| *path == form.file);
+                    all.retain(|path, _| *path == file);
                     for edits in all.values_mut() {
                         edits.retain(|edit| {
-                            form.target.start <= edit.range.start
-                                && edit.range.end <= form.target.end
+                            target.start <= edit.range.start && edit.range.end <= target.end
                         });
                     }
                     all.retain(|_, edits| !edits.is_empty());
@@ -1013,7 +1049,7 @@ impl Root {
             return Err("変えるところはありません".into());
         }
         if !edits.is_empty() {
-            elsewhere.entry(form.file.clone()).or_default().extend(edits);
+            elsewhere.entry(file).or_default().extend(edits);
         }
         packages.sort();
         packages.dedup();
@@ -1026,9 +1062,11 @@ impl Root {
         Ok(elsewhere)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "edits_of の一部を分けたもの")]
     fn float_edits(
         &self,
         form: &Form,
+        target: &Range<usize>,
         text: &str,
         index: &Index,
         edits: &mut Vec<Edit>,
@@ -1040,10 +1078,9 @@ impl Root {
         let at = index
             .environments
             .iter()
-            .position(|e| e.span == form.target)
+            .position(|e| e.span == *target)
             .ok_or("図か表がありません")?;
-        let inside =
-            |span: &Range<usize>| form.target.start <= span.start && span.end <= form.target.end;
+        let inside = |span: &Range<usize>| target.start <= span.start && span.end <= target.end;
         if form.has("place") {
             let known = figure::placements(&model.profile, &model.facts);
             let method = PLACES
@@ -1106,9 +1143,11 @@ impl Root {
     }
 
     /// 言語ごとの見た目を、最初に読むファイルに書く。
+    #[expect(clippy::too_many_arguments, reason = "edits_of の一部を分けたもの")]
     fn style_edit(
         &self,
         form: &Form,
+        file: &str,
         language: Language,
         elsewhere: &mut Edits,
         edits: &mut Vec<Edit>,
@@ -1134,7 +1173,7 @@ impl Root {
         if look == Look::Color {
             packages.push("color".into());
         }
-        if root == form.file {
+        if root == file {
             edits.push(edit);
         } else {
             elsewhere.entry(root.to_owned()).or_default().push(edit);
@@ -1186,7 +1225,7 @@ pub(super) fn heading_at(index: &Index, at: usize) -> Option<usize> {
     index.headings.iter().rposition(|heading| heading.span.start <= at)
 }
 
-fn lines_of(text: &str) -> Result<Option<RangeInclusive<usize>>, String> {
+pub(super) fn lines_of(text: &str) -> Result<Option<RangeInclusive<usize>>, String> {
     if text.is_empty() {
         return Ok(None);
     }

@@ -1,5 +1,6 @@
 //! 1つのファイルの本文と、局所編集・取り消し。
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use similar::{ChangeTag, TextDiff};
@@ -82,6 +83,15 @@ pub struct Document {
     saved: u64,
     next: u64,
     relexed: usize,
+    pins: BTreeMap<u64, Pin>,
+}
+
+/// 本文が変わっても追い続ける範囲。
+#[derive(Clone, Debug)]
+struct Pin {
+    range: Range<usize>,
+    /// 消えたときの、元の文字と、残った位置から見た始まり。元に戻れば、また追う。
+    lost: Option<(String, isize)>,
 }
 
 impl Document {
@@ -99,6 +109,7 @@ impl Document {
             saved: 0,
             next: 0,
             relexed: 0,
+            pins: BTreeMap::new(),
         };
         document.lex_all();
         document
@@ -181,6 +192,59 @@ impl Document {
     pub fn position(&self, at: usize) -> (usize, usize) {
         let line = self.line_of(at);
         (line, self.text[self.starts[line]..at].chars().count())
+    }
+
+    // ---- 範囲を追う ----
+
+    /// この範囲を、本文の変更に合わせて追う。使い終えたら `unpin` する。
+    pub fn pin(&mut self, range: Range<usize>) -> u64 {
+        let number = self.pins.last_key_value().map_or(1, |(last, _)| last + 1);
+        self.pins.insert(number, Pin { range, lost: None });
+        number
+    }
+
+    pub fn unpin(&mut self, number: u64) {
+        self.pins.remove(&number);
+    }
+
+    /// いまの範囲。消えていれば `None`。
+    pub fn pinned(&self, number: u64) -> Option<Range<usize>> {
+        self.pins.get(&number).filter(|pin| pin.lost.is_none()).map(|pin| pin.range.clone())
+    }
+
+    /// `edit` を長さ `new` の文字に置き換える前に、消える範囲の中身を残す。
+    fn move_pins(&mut self, edit: &Range<usize>, new: usize) {
+        for pin in self.pins.values_mut() {
+            let range = pin.range.clone();
+            let shift = |at: usize| at + new - edit.len();
+            if edit.end <= range.start {
+                pin.range = shift(range.start)..shift(range.end);
+            } else if edit.start >= range.end {
+                // 後ろの変更は関係しない。
+            } else if range.start <= edit.start && edit.end <= range.end && *edit != range {
+                pin.range.end = shift(range.end);
+            } else {
+                let text = self.text[range.clone()].to_owned();
+                pin.lost = Some((text, range.start as isize - edit.start as isize));
+                pin.range = edit.start..edit.start;
+            }
+        }
+    }
+
+    /// 消えた範囲が元の文字に戻っていれば、また追えるようにする。
+    fn restore_pins(&mut self, edit: usize) {
+        for pin in self.pins.values_mut() {
+            let Some((text, offset)) = &pin.lost else { continue };
+            // 同じ所に文字が入ったときは、入った文字の始まりから数える。
+            for base in [edit, pin.range.start] {
+                let Some(start) = base.checked_add_signed(*offset) else { continue };
+                let range = start..start + text.len();
+                if self.text.get(range.clone()) == Some(text) {
+                    *pin = Pin { range, lost: None };
+                    break;
+                }
+            }
+        }
     }
 
     // ---- 編集 ----
@@ -308,7 +372,9 @@ impl Document {
         let first = self.line_of(range.start);
         let last = self.line_of(range.end);
         let old = self.text[range.clone()].to_owned();
+        self.move_pins(&range, new.len());
         self.text.replace_range(range.clone(), new);
+        self.restore_pins(range.start);
 
         let begin = self.starts[first];
         let tail = self.starts.get(last + 1).map(|start| start + new.len() - old.len());
@@ -370,7 +436,8 @@ impl Document {
                 return Err(EditError::OutsideTarget(edit.range.clone()));
             }
         }
-        let mut after = Self { undo: Vec::new(), redo: Vec::new(), ..self.clone() };
+        let mut after =
+            Self { undo: Vec::new(), redo: Vec::new(), pins: BTreeMap::new(), ..self.clone() };
         for edit in sorted.iter().rev() {
             after.replace(edit.range.clone(), &edit.text);
         }
@@ -593,6 +660,33 @@ mod tests {
         let preview = document.preview(&[Edit::new(3..4, "目的")], 2..5).unwrap();
         assert_eq!(preview.text, "a {目的} c\nnext\n\\begin{x}\n");
         assert_eq!(preview.hunks.len(), 1);
+    }
+
+    #[test]
+    fn pins_follow_the_text() {
+        let mut document = Document::from_text("ab[cd]ef");
+        let pin = document.pin(2..6);
+        let read =
+            |document: &Document| document.pinned(pin).map(|r| document.text()[r].to_owned());
+        document.apply(vec![Edit::insert(0, "xx"), Edit::insert(2, "y")], "x").unwrap();
+        assert_eq!(read(&document).unwrap(), "[cd]");
+        document.apply(vec![Edit::insert(6, "z")], "x").unwrap();
+        assert_eq!(read(&document).unwrap(), "[zcd]");
+        document.apply(vec![Edit::insert(10, "後")], "x").unwrap();
+        assert_eq!(read(&document).unwrap(), "[zcd]");
+        document.apply(vec![Edit::new(0..document.text().len(), "")], "x").unwrap();
+        assert_eq!(read(&document), None);
+        document.undo();
+        assert_eq!(read(&document).unwrap(), "[zcd]");
+        // 端だけが消えても、戻せばまた追う。
+        document.apply(vec![Edit::new(4..7, "")], "x").unwrap();
+        assert_eq!(read(&document), None);
+        document.apply(vec![Edit::insert(0, "前")], "x").unwrap();
+        document.undo();
+        document.undo();
+        assert_eq!(read(&document).unwrap(), "[zcd]");
+        document.unpin(pin);
+        assert_eq!(document.pinned(pin), None);
     }
 
     #[test]

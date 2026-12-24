@@ -658,6 +658,137 @@ fn swap(text: &str, a: &Range<usize>, b: &Range<usize>) -> Vec<Edit> {
     vec![Edit::new(a.clone(), &text[b.clone()]), Edit::new(b.clone(), &text[a.clone()])]
 }
 
+// ---- 見た目 ----
+
+/// 画面で描くための、表の見た目。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    /// 列の左にある縦線の数。最後は、右端の線。
+    pub bars: Vec<usize>,
+    /// 行の上にある横線。最後は、下端の線。
+    pub rules: Vec<Rule>,
+    pub rows: Vec<Vec<LookCell>>,
+}
+
+/// 横線を引く列。全体なら `0..列の数`。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rule(pub Vec<Range<usize>>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LookCell {
+    pub text: String,
+    pub align: Align,
+    pub columns: usize,
+}
+
+/// `\multicolumn` や `\multirow` の、最後の引数の中身と、列の指定。
+fn merged(text: &str) -> Option<(String, Option<String>)> {
+    let command = ["\\multicolumn", "\\multirow"].into_iter().find(|c| text.starts_with(c))?;
+    let index = Index::build(&Document::from_text(text), &Syntax::default());
+    let (arguments, _) = index.arguments(text, 0, 3);
+    let required: Vec<_> = arguments.iter().filter(|a| !a.optional).collect();
+    let [_, second, last] = required[..] else { return None };
+    let spec = (command == "\\multicolumn").then(|| text[second.span.clone()].to_owned());
+    Some((text[last.span.clone()].to_owned(), spec))
+}
+
+/// 結合の書き方を外した、セルの中身。
+fn plain(text: &str) -> (String, Option<Align>) {
+    let (mut text, mut align) = (text.to_owned(), None);
+    while let Some((inner, spec)) = merged(text.trim()) {
+        if let Some(spec) = spec {
+            align = spec.chars().find_map(|c| match c {
+                'l' => Some(Align::Left),
+                'c' => Some(Align::Center),
+                'r' => Some(Align::Right),
+                _ => None,
+            });
+        }
+        text = inner;
+    }
+    (text.trim().to_owned(), align)
+}
+
+impl Table {
+    pub fn look(&self, text: &str, spec: &Span) -> Look {
+        let width = self.columns.len();
+        let count = |span: Span| {
+            // `>{…|…}` の中の縦線は数えない。
+            let mut depth = 0;
+            let mut bars = 0;
+            for c in text.get(span).unwrap_or("").chars() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    '|' if depth == 0 => bars += 1,
+                    _ => {}
+                }
+            }
+            bars
+        };
+        let mut from = spec.start;
+        let mut bars = Vec::new();
+        for column in &self.columns {
+            bars.push(count(from..column.span.start));
+            from = column.span.end;
+        }
+        bars.push(count(from..spec.end));
+        let mut rules = Vec::new();
+        let mut from = self.body.start;
+        for row in &self.rows {
+            rules.push(rule(text.get(from..row.span.start).unwrap_or(""), width));
+            from = row.end.as_ref().map_or(row.span.end, |end| end.end);
+        }
+        rules.push(rule(text.get(from..self.body.end).unwrap_or(""), width));
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| {
+                let mut at = 0;
+                let mut cells: Vec<LookCell> = Vec::new();
+                for cell in &row.cells {
+                    let own = self.columns.get(at).and_then(Column::align);
+                    let (text, align) = plain(&cell.text);
+                    let align = align.or(own).unwrap_or(Align::Left);
+                    cells.push(LookCell { text, align, columns: cell.columns });
+                    at += cell.columns;
+                }
+                for _ in at..width {
+                    cells.push(LookCell { text: String::new(), align: Align::Left, columns: 1 });
+                }
+                cells
+            })
+            .collect();
+        Look { bars, rules, rows }
+    }
+}
+
+/// 行の間に書かれた横線。
+fn rule(between: &str, width: usize) -> Rule {
+    let mut found = Vec::new();
+    for (at, _) in between.match_indices('\\') {
+        let rest = &between[at..];
+        let is = |name: &str| {
+            rest.strip_prefix(name)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphabetic()))
+        };
+        if ["\\hline", "\\toprule", "\\midrule", "\\bottomrule"].into_iter().any(is) {
+            found.push(0..width);
+        } else if is("\\cline") || is("\\cmidrule") {
+            let range = rest.split_once('{').and_then(|(_, rest)| rest.split_once('}'));
+            let range = range.and_then(|(range, _)| range.split_once('-'));
+            if let Some((Ok(a), Ok(b))) =
+                range.map(|(a, b)| (a.trim().parse::<usize>(), b.trim().parse::<usize>()))
+                && 0 < a
+                && a <= b
+            {
+                found.push(a - 1..b.min(width));
+            }
+        }
+    }
+    Rule(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -800,5 +931,22 @@ mod tests {
         }
         let change = Change::Cell { row: 1, column: 0, text: "\\SI{5}{\\%}".into() };
         assert!(table.preview(&document, &Syntax::default(), &change).is_ok());
+    }
+
+    #[test]
+    fn the_look_has_rules_and_merged_cells() {
+        let text = "\\begin{tabular}{|l|c||r|}\\hline\na & \\multicolumn{2}{r|}{b}\\\\\n\\cline{2-3}\nc & \\multirow{2}{*}{$x$}\\\\\\hline\\hline\n\\end{tabular}";
+        let index = Index::build(&Document::from_text(text), &Syntax::default());
+        let table = read(text, &index, 0);
+        let spec = index.environments[0].arguments.last().unwrap().span.clone();
+        let look = table.look(text, &spec);
+        assert_eq!(look.bars, [1, 1, 2, 1]);
+        assert_eq!(look.rules[0].0.as_slice(), std::slice::from_ref(&(0..3)));
+        assert_eq!(look.rules[1].0.as_slice(), std::slice::from_ref(&(1..3)));
+        assert_eq!(look.rules[2].0, [0..3, 0..3]);
+        assert_eq!(look.rows[0][1].text, "b");
+        assert_eq!((look.rows[0][1].align, look.rows[0][1].columns), (Align::Right, 2));
+        assert_eq!(look.rows[1][1].text, "$x$");
+        assert_eq!(look.rows[1].len(), 3);
     }
 }

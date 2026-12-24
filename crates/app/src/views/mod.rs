@@ -3,7 +3,9 @@
 mod changes;
 mod form;
 mod grid;
+mod looks;
 mod options;
+mod popup;
 mod templates;
 
 use std::ops::Range;
@@ -12,9 +14,9 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    MouseButton, MouseDownEvent, Pixels, Point, Role, SharedString, Subscription, TitlebarOptions,
-    Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point, prelude::*, px,
-    size,
+    MouseButton, MouseDownEvent, Pixels, Point, Role, ScrollHandle, SharedString, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point,
+    prelude::*, px, size,
 };
 use te_core::diagnostics::Diagnostic;
 use te_core::rules::Severity;
@@ -25,19 +27,23 @@ pub use form::Task;
 pub use grid::Grid;
 pub use templates::Detail;
 
+use popup::{Body, Popup};
+
 use crate::editor::{Editor, PastedUrl};
 use crate::glass::surface;
 use crate::input::{self, TextInput};
 use crate::model::{Event, Model};
 use crate::preview::Preview;
 use crate::theme::{Theme, alpha};
-use crate::widgets::{button, capsule, glyph, icon, link, tip};
+use crate::widgets::{button, capsule, drawing, glyph, icon, link, tip};
 
 actions!(texeditor, [Build, Save, Open, Find, FindInPdf, ZoomIn, ZoomOut, ZoomReset, Cancel]);
 
 const NAME: &str = "RustTexEditor";
 const EDGE: f32 = 12.;
-const SIDEBAR: f32 = 224.;
+const SIDEBAR: f32 = 157.;
+/// 挿入バーの幅。
+const BAR: f32 = 64.;
 const HEADER: f32 = 64.;
 const ROW: f32 = 34.;
 /// 長い一覧を、一度に出す数。
@@ -87,24 +93,6 @@ pub fn open(model: Entity<Model>, cx: &mut App) {
     .detach();
 }
 
-/// 右側に出すもの。
-enum Side {
-    Pdf,
-    Problems,
-    Problem(Diagnostic),
-    Changes(Proposal),
-    Form(form::Form),
-    Grid(Grid),
-    /// 表の幅を収める直し方。ファイル、環境の番号、開いたときの本文の番号。
-    Width(String, usize, u64),
-    Search,
-    Templates,
-    Template(Detail),
-    Options,
-    Encodings,
-    Log,
-}
-
 /// 画面で編集する対象。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -129,9 +117,14 @@ pub struct Root {
     preview: Entity<Preview>,
     focus: FocusHandle,
     theme: Theme,
-    side: Side,
-    /// 戻る先。
-    back: Vec<Side>,
+    /// PDF の上に積むもの。先頭が一番上。
+    popups: Vec<Popup>,
+    /// 操作中のもの。
+    active: Option<usize>,
+    /// 入力した内容があるまま、最後に閉じたもの。
+    closed: Option<Popup>,
+    serial: usize,
+    column: ScrollHandle,
     menu: Option<(Point<Pixels>, Vec<MenuItem>)>,
     query: Entity<TextInput>,
     kind: usize,
@@ -143,8 +136,6 @@ pub struct Root {
     sliding: bool,
     /// 次に描くとき、入力をここへ移す。前の入力欄が消えても、キー操作が届くように。
     refocus: Option<FocusHandle>,
-    /// 長い一覧を、どこまで出すか。
-    limit: usize,
     _model: [Subscription; 4],
 }
 
@@ -172,7 +163,7 @@ impl Root {
                 cx.notify();
             }
         });
-        let changes = cx.observe(&model, |this, model, cx| {
+        let changes = cx.observe_in(&model, window, |this, model, window, cx| {
             // 貼り付けた文字が変わったら、もう勧めない。
             let model = model.read(cx);
             let text =
@@ -182,26 +173,23 @@ impl Root {
             }) {
                 this.pasted = None;
             }
+            this.follow(window, cx);
             cx.notify();
         });
         let events = cx.subscribe_in(&model, window, |this, model, event, window, cx| {
             if matches!(event, Event::Opened) {
                 let undecided =
                     model.read(cx).project.as_ref().is_some_and(|p| !p.undecided.is_empty());
-                this.side = if undecided { Side::Encodings } else { Side::Pdf };
-                this.back.clear();
+                this.popups.clear();
+                this.closed = None;
+                this.active = None;
                 this.pasted = None;
-                this.limit = PAGE;
                 // 前に閉じたときの画面は、起動して最初に開いた文書にだけ戻す。
                 let view = std::mem::take(&mut this.view);
-                if !undecided {
-                    match view.as_str() {
-                        "search" => this.go_to(Side::Search, cx),
-                        "problems" => this.go_to(Side::Problems, cx),
-                        "options" => this.go_to(Side::Options, cx),
-                        "templates" => this.show_templates(cx),
-                        _ => {}
-                    }
+                if undecided {
+                    this.open_popup(Body::Encodings, None, cx);
+                } else {
+                    this.reopen_screens(&view, cx);
                 }
                 let name = model.read(cx).name();
                 window.set_window_title(&format!("{name} - {NAME}"));
@@ -236,8 +224,11 @@ impl Root {
             editor,
             preview,
             focus: cx.focus_handle(),
-            side: Side::Pdf,
-            back: Vec::new(),
+            popups: Vec::new(),
+            active: None,
+            closed: None,
+            serial: 0,
+            column: ScrollHandle::new(),
             menu: None,
             query,
             kind: model_kind,
@@ -246,7 +237,6 @@ impl Root {
             pasted: None,
             sliding: false,
             refocus: None,
-            limit: PAGE,
             _model: [changes, events, typed, pasted],
         }
     }
@@ -256,68 +246,12 @@ impl Root {
         self.pick(folder, cx, |this, path, cx| this.open_path(path, cx));
     }
 
-    /// 右側に別のものを出す。前のものへは「戻る」で戻れる。
-    fn go_to(&mut self, side: Side, cx: &mut Context<Self>) {
-        let old = std::mem::replace(&mut self.side, side);
-        // サイドバーや上の操作から開くものは、新しい始まりとして扱う。
-        if matches!(self.side, Side::Search | Side::Templates | Side::Options | Side::Problems) {
-            self.back.clear();
-        } else if !matches!(old, Side::Pdf) {
-            self.back.push(old);
-        }
-        // 確認を待つ間の入力は、ソースに入れない。
-        self.refocus = match self.side {
-            Side::Form(_) | Side::Grid(_) | Side::Search => None,
-            Side::Changes(_) => Some(self.focus.clone()),
-            _ => Some(self.editor.focus_handle(cx)),
-        };
-        self.limit = PAGE;
-        cx.notify();
-    }
-
-    /// 画面の名前。
-    pub fn screen(&self) -> &'static str {
-        match &self.side {
-            Side::Pdf => "pdf",
-            Side::Problems => "problems",
-            Side::Problem(_) => "problem",
-            Side::Changes(_) => "changes",
-            Side::Form(_) => "form",
-            Side::Grid(_) => "grid",
-            Side::Width(..) => "width",
-            Side::Search => "search",
-            Side::Templates => "templates",
-            Side::Template(_) => "template",
-            Side::Options => "options",
-            Side::Encodings => "encodings",
-            Side::Log => "log",
-        }
-    }
-
     pub fn remember_view(&self, cx: &mut Context<Self>) {
-        let (view, kind) = (self.screen().to_owned(), self.kind);
+        let (view, kind) = (self.kept_screens(), self.kind);
         self.model.update(cx, |model, _| {
             model.settings.view = view;
             model.settings.kind = kind;
         });
-    }
-
-    /// PDF に戻り、続けてソースに入力できるようにする。
-    fn show_pdf(&mut self, cx: &App) {
-        self.side = Side::Pdf;
-        self.back.clear();
-        self.refocus = Some(self.editor.focus_handle(cx));
-    }
-
-    fn go_back(&mut self, cx: &mut Context<Self>) {
-        match self.back.pop() {
-            Some(side) => {
-                self.side = side;
-                self.refocus = Some(self.focus.clone());
-            }
-            None => self.show_pdf(cx),
-        }
-        cx.notify();
     }
 
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -408,7 +342,7 @@ impl Root {
     /// 左の下端。文書がなくても使える。
     fn shelf(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
-        let entry = |id: &'static str, glyph, on: bool| {
+        let entry = |id: &'static str, picture, on: bool| {
             let hover = theme.ink(0.05);
             div()
                 .id(id)
@@ -423,7 +357,7 @@ impl Root {
                 .cursor_pointer()
                 .when(on, |d| d.bg(theme.ink(0.08)))
                 .when(!on, |d| d.hover(move |style| style.bg(hover)))
-                .child(icon(glyph, 14.).text_color(theme.sub))
+                .child(drawing(picture, 17., theme.sub))
                 .child(id)
         };
         div()
@@ -435,14 +369,18 @@ impl Root {
             .child(
                 entry(
                     "テンプレート",
-                    glyph::TEMPLATE,
-                    matches!(self.side, Side::Templates | Side::Template(_)),
+                    drawing::TEMPLATE,
+                    self.is_open(|body| matches!(body, Body::Templates | Body::Template(_))),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.show_templates(cx))),
             )
             .child(
-                entry("設定", glyph::SETTINGS, matches!(self.side, Side::Options))
-                    .on_click(cx.listener(|this, _, _, cx| this.go_to(Side::Options, cx))),
+                entry(
+                    "設定",
+                    drawing::SETTINGS,
+                    self.is_open(|body| matches!(body, Body::Options)),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.show_options(cx))),
             )
     }
 
@@ -477,6 +415,7 @@ impl Root {
             .enumerate()
             .map(|(number, (path, at, level, title))| {
                 let (on, hover) = (current == Some(number), theme.ink(0.05));
+                let indent = 12. * f32::from(level - top);
                 div()
                     .id(("heading", number))
                     .role(Role::Button)
@@ -484,14 +423,18 @@ impl Root {
                     .aria_selected(on)
                     .flex_none()
                     .h(px(ROW))
-                    .pl(px(12. + 16. * f32::from(level - top)))
-                    .pr(px(12.))
+                    .pl(px(10. + indent))
+                    .pr(px(8.))
                     .rounded(px(10.))
                     .flex()
                     .items_center()
                     .cursor_pointer()
                     .when(on, |d| d.bg(theme.ink(0.08)))
                     .when(!on, |d| d.hover(move |style| style.bg(hover)))
+                    // 入りきらない見出しだけ、全文を吹き出しに出す。
+                    .when(columns(&title) as f32 * 6.8 > SIDEBAR - 48. - indent, |d| {
+                        d.tooltip(tip(title.clone(), theme))
+                    })
                     .child(div().min_w_0().truncate().child(title))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.model.update(cx, |model, cx| model.show(&path, Some(at..at), cx));
@@ -537,23 +480,46 @@ impl Root {
         self.menu = Some((point(px(EDGE + 10.), px(EDGE + 54.)), items));
     }
 
-    /// 上の「挿入」。
-    fn insert_menu(&mut self, cx: &mut Context<Self>) {
-        let items = Self::insert_items();
-        self.menu = Some((point(px(EDGE * 2. + SIDEBAR), px(EDGE + 48.)), items));
-        cx.notify();
-    }
-
-    fn insert_items() -> Vec<MenuItem> {
-        Task::INSERT
-            .into_iter()
-            .map(|(task, name)| MenuItem {
-                label: name.into(),
-                checked: false,
-                apart: false,
-                run: Rc::new(move |this, window, cx| this.new_form(task, window, cx)),
-            })
-            .collect()
+    /// ソースの左の、入れるものの並び。
+    fn insert_bar(&self, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme;
+        let hover = theme.ink(0.07);
+        let items = Task::INSERT.into_iter().map(|(task, name, picture)| {
+            div()
+                .id(name)
+                .role(Role::Button)
+                .aria_label(format!("{name}を入れる"))
+                .relative()
+                .h(px(46.))
+                .rounded(px(12.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(3.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .child(drawing(picture, 20., theme.text))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(13.))
+                        .text_color(theme.sub)
+                        .child(name),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| this.new_form(task, window, cx)))
+        });
+        div()
+            .absolute()
+            .left(px(EDGE * 2. + SIDEBAR))
+            .top(px(HEADER))
+            .w(px(BAR))
+            .p(px(6.))
+            .rounded(px(18.))
+            .flex()
+            .flex_col()
+            .child(surface(&theme, false, 18.))
+            .children(items)
     }
 
     /// ソースを右ボタンで押したとき。その場所でできることを先に出す。
@@ -637,28 +603,34 @@ impl Root {
     /// 元のファイルから、コードを写し直す。
     pub fn refresh_code(&mut self, cx: &mut Context<Self>) {
         let Some(copied) = self.copied_at(cx) else { return };
-        let model = self.model.read(cx);
-        let Some(project) = &model.project else { return };
-        let Some(document) = project.document(&model.current) else { return };
-        let file = model.current.clone();
-        let result = te_core::project::join("", &copied.path)
-            .and_then(|path| std::fs::read_to_string(project.folder.join(path)).ok())
-            .ok_or("元のファイルを読めません")
-            .and_then(|source| {
-                te_core::code::refresh(document.text(), &copied, &source, document.newline())
-            });
-        match result {
-            Ok(Some(edit)) => {
-                let edits = std::collections::BTreeMap::from([(file, vec![edit])]);
-                self.propose(Proposal::new("コードを写し直す".into(), edits), true, cx);
-            }
-            Ok(None) => self.model.update(cx, |model, cx| model.say("元のファイルと同じです", cx)),
-            Err(message) => self.model.update(cx, |model, cx| model.say(message, cx)),
+        let target = (self.model.read(cx).current.clone(), copied.body);
+        let id = self.open_popup(Body::Changes, Some(target), cx);
+        self.propose(changes::Source::Refresh, cx);
+        // 変えるところがなければ、理由だけを知らせる。
+        let message = self.active_mut().and_then(|popup| popup.message.take());
+        if let Some(message) = message {
+            self.finish_popup(id, cx);
+            self.model.update(cx, |model, cx| model.say(message, cx));
         }
     }
 
+    fn refresh_edits(&self, popup: &Popup, cx: &App) -> Result<form::Edits, String> {
+        let (file, span) = self.target_of(popup, cx).ok_or("対象がソースからなくなりました")?;
+        let project = self.model.read(cx).project.as_ref().ok_or("文書がありません")?;
+        let document = project.document(&file).ok_or("文書がありません")?;
+        let index = project.index(&file).ok_or("文書がありません")?;
+        let copies = te_core::code::copies(document.text(), &index);
+        let copied = copies.into_iter().find(|copied| copied.body == span);
+        let copied = copied.ok_or("対象がソースからなくなりました")?;
+        let source = te_core::project::join("", &copied.path)
+            .and_then(|path| std::fs::read_to_string(project.folder.join(path)).ok())
+            .ok_or("元のファイルを読めません")?;
+        let edit = te_core::code::refresh(document.text(), &copied, &source, document.newline())?;
+        let edit = edit.ok_or("元のファイルと同じです")?;
+        Ok(form::Edits::from([(file, vec![edit])]))
+    }
+
     fn find_in_pdf(&mut self, cx: &mut Context<Self>) {
-        self.show_pdf(cx);
         self.model.update(cx, |model, cx| model.find_in_pdf(cx));
         cx.notify();
     }
@@ -764,15 +736,10 @@ impl Root {
         };
         let restore = if window.is_maximized() { glyph::RESTORE } else { glyph::MAXIMIZE };
         let label = if building { "中止" } else { "PDFを作成" };
-        // 右側に主な操作があるときは、塗りをそちらに譲る。
-        let primary = matches!(
-            self.side,
-            Side::Changes(_) | Side::Form(_) | Side::Grid(_) | Side::Template(_)
-        );
         div()
             .absolute()
             .top_0()
-            .left(px(EDGE * 2. + SIDEBAR))
+            .left(px(EDGE * 3. + SIDEBAR + BAR))
             .right_0()
             .h(px(HEADER))
             .pt(px(EDGE))
@@ -784,7 +751,7 @@ impl Root {
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
             .when(ready, |d| {
                 d.child(
-                    button("build", label, !building && !primary, &theme)
+                    button("build", label, !building, &theme)
                         .h(px(40.))
                         // 文字が変わっても、幅を変えない。
                         .w(px(112.))
@@ -829,15 +796,11 @@ impl Root {
                 .gap(px(8.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
+                .when(id == "find", |d| d.child(drawing(drawing::SEARCH, 16., theme.sub)))
                 .child(label)
         };
         let first = self.targets(cx).into_iter().next();
         capsule(&theme)
-            .child(
-                tool("insert", "挿入")
-                    .child(icon(glyph::DOWN, 9.).text_color(theme.sub))
-                    .on_click(cx.listener(|this, _, _, cx| this.insert_menu(cx))),
-            )
             .child(
                 tool("find", "検索")
                     .tooltip(tip("Ctrl+F", theme))
@@ -900,6 +863,23 @@ impl Root {
                     .into_any_element(),
             );
         }
+        if let Some(title) = self.closed_title() {
+            return Some(
+                shell()
+                    .child(div().flex_1().min_w_0().child(format!("「{title}」を閉じました")))
+                    .child(
+                        link("reopen", "元に戻す", &theme)
+                            .on_click(cx.listener(|this, _, _, cx| this.reopen_closed(cx))),
+                    )
+                    .child(link("dismiss", "閉じる", &theme).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.forget_closed(cx);
+                            cx.notify();
+                        },
+                    )))
+                    .into_any_element(),
+            );
+        }
         if self.pasted.is_some() {
             return Some(
                 shell()
@@ -922,9 +902,12 @@ impl Root {
                 && problem.line == line
         });
         let problem = here.or(problems.first())?.clone();
-        let many = problems.len() > 1 && !matches!(self.side, Side::Problems);
-        let fixable =
-            !matches!(self.side, Side::Problem(_)) && !self.fixes_for(&problem, cx).is_empty();
+        let many = problems.len() > 1 && !self.is_open(|body| matches!(body, Body::Problems));
+        let shown = |body: &Body| {
+            matches!(body, Body::Problem(open)
+                if (&open.rule, &open.message) == (&problem.rule, &problem.message))
+        };
+        let fixable = !self.is_open(shown) && !model.fixes(&problem).is_empty();
         let detail = problem.clone();
         let color = if problem.severity == Severity::Error { theme.danger } else { theme.warning };
         let target = problem.clone();
@@ -951,14 +934,14 @@ impl Root {
                     d.child(link("fix", "直し方", &theme).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.jump(&detail, cx);
-                            this.go_to(Side::Problem(detail.clone()), cx);
+                            this.open_popup(Body::Problem(detail.clone()), None, cx);
                         },
                     )))
                 })
                 .when(many, |d| {
                     d.child(link("problems", "すべての問題", &theme).on_click(cx.listener(
                         |this, _, _, cx| {
-                            this.go_to(Side::Problems, cx);
+                            this.show_problems(cx);
                         },
                     )))
                 })
@@ -968,15 +951,15 @@ impl Root {
 
     // ---- 右 ----
 
-    fn problems(&self, cx: &mut Context<Self>) -> Div {
+    fn render_problems(&self, popup: &Popup, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let model = self.model.read(cx);
         let problems = model.problems();
-        let more = problems.len() > self.limit;
+        let more = problems.len() > popup.limit;
         let none = problems.is_empty();
         let rows: Vec<_> = problems
             .into_iter()
-            .take(self.limit)
+            .take(popup.limit)
             .enumerate()
             .map(|(number, problem)| {
                 let hover = theme.ink(0.05);
@@ -1011,121 +994,64 @@ impl Root {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.jump(&target, cx);
-                        this.go_to(Side::Problem(target.clone()), cx);
+                        this.open_popup(Body::Problem(target.clone()), None, cx);
                     }))
             })
             .collect();
         let logged = !self.model.read(cx).log.is_empty();
-        self.panel("問題", cx)
-            .when(none, |d| d.child(div().px(px(12.)).child("問題はありません")))
-            .when(logged, |d| {
-                d.child(
-                    div().px(px(12.)).child(
-                        link("log", "TeX の記録を見る", &theme)
-                            .on_click(cx.listener(|this, _, _, cx| this.go_to(Side::Log, cx))),
-                    ),
-                )
-            })
-            .child(
-                div()
-                    .id("list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(rows)
-                    .when(more, |d| d.child(self.more(cx))),
-            )
-    }
-
-    /// 右側に出す面。見出しと、PDF に戻る操作を持つ。
-    fn panel(&self, title: impl Into<SharedString>, cx: &mut Context<Self>) -> Div {
         div()
-            .size_full()
-            .p(px(14.))
-            .rounded(px(14.))
-            .bg(self.theme.card)
             .flex()
             .flex_col()
             .gap(px(8.))
+            .when(none, |d| d.child(div().px(px(12.)).pb(px(8.)).child("問題はありません")))
+            .when(logged, |d| {
+                d.child(div().px(px(12.)).child(link("log", "TeX の記録を見る", &theme).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.open_popup(Body::Log, None, cx);
+                    }),
+                )))
+            })
             .child(
                 div()
-                    .px(px(12.))
                     .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title.into()),
-                    )
-                    .child(
-                        link(
-                            "back",
-                            if self.back.is_empty() { "閉じる" } else { "戻る" },
-                            &self.theme,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
-                    ),
+                    .flex_col()
+                    .children(rows)
+                    .when(more, |d| d.child(self.more(popup, cx))),
             )
     }
 
     fn right(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
-        match &self.side {
-            Side::Problem(problem) => self.render_problem(problem, cx).into_any_element(),
-            Side::Changes(proposal) => self.render_changes(proposal, cx).into_any_element(),
-            Side::Form(form) => self.render_form(form, cx).into_any_element(),
-            Side::Grid(grid) => self.render_grid(grid, cx).into_any_element(),
-            Side::Width(file, number, revision) => {
-                self.render_width(file, *number, *revision, cx).into_any_element()
-            }
-            Side::Search => self.render_search(cx).into_any_element(),
-            Side::Templates => self.render_templates(cx).into_any_element(),
-            Side::Template(detail) => self.render_template(detail, cx).into_any_element(),
-            Side::Options => self.render_options(cx).into_any_element(),
-            Side::Encodings => self.render_encodings(cx).into_any_element(),
-            Side::Log => self.render_log(cx).into_any_element(),
-            Side::Problems => self.problems(cx).into_any_element(),
-            Side::Pdf => {
-                let model = self.model.read(cx);
-                if model.built.is_none() {
-                    // 紙の置き場所だけを示す。
-                    return div()
-                        .size_full()
-                        .rounded(px(14.))
-                        .bg(theme.ink(0.03))
-                        .into_any_element();
-                }
-                div()
-                    .relative()
-                    .size_full()
-                    .child(self.preview.clone())
-                    .when(model.is_stale() && !model.is_building(), |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .bottom(px(14.))
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .px(px(14.))
-                                        .py(px(6.))
-                                        .rounded(px(10.))
-                                        .bg(theme.card)
-                                        .shadow_md()
-                                        .child("変更前の PDF です"),
-                                ),
-                        )
-                    })
-                    .into_any_element()
-            }
+        let model = self.model.read(cx);
+        if model.built.is_none() {
+            // 紙の置き場所だけを示す。
+            return div().size_full().rounded(px(14.)).bg(theme.ink(0.03)).into_any_element();
         }
+        div()
+            .relative()
+            .size_full()
+            .child(self.preview.clone())
+            .when(model.is_stale() && !model.is_building(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(14.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(14.))
+                                .py(px(6.))
+                                .rounded(px(10.))
+                                .bg(theme.card)
+                                .shadow_md()
+                                .child("変更前の PDF です"),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 
     /// 何も開いていないとき。
@@ -1182,17 +1108,15 @@ impl Render for Root {
                         .children(self.bar(cx)),
                 )
                 .child(div().flex_1().min_w_0().h_full().child(self.right(cx)))
-        } else if matches!(self.side, Side::Pdf) {
-            self.welcome(cx)
         } else {
             div()
                 .size_full()
                 .flex()
                 .flex_col()
-                .gap(px(12.))
-                .child(div().flex_1().min_h_0().child(self.right(cx)))
+                .child(div().flex_1().min_h_0().child(self.welcome(cx)))
                 .children(self.bar(cx))
         };
+        let left = if ready { EDGE * 3. + SIDEBAR + BAR } else { EDGE * 2. + SIDEBAR };
         div()
             .id("root")
             .track_focus(&self.focus)
@@ -1212,17 +1136,17 @@ impl Render for Root {
                     this.find(window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &input::Enter, window, cx| match &this.side {
-                Side::Form(_) => this.submit(cx),
-                Side::Grid(_) => this.next_cell(1, 0, window, cx),
+            .on_action(cx.listener(|this, _: &input::Enter, window, cx| match this.screen() {
+                "form" => this.submit(cx),
+                "grid" => this.next_cell(1, 0, window, cx),
                 _ => {}
             }))
-            .on_action(cx.listener(|this, _: &input::Next, window, cx| match &this.side {
-                Side::Grid(_) => this.next_cell(0, 1, window, cx),
+            .on_action(cx.listener(|this, _: &input::Next, window, cx| match this.screen() {
+                "grid" => this.next_cell(0, 1, window, cx),
                 _ => this.next_field(1, window, cx),
             }))
-            .on_action(cx.listener(|this, _: &input::Previous, window, cx| match &this.side {
-                Side::Grid(_) => this.next_cell(0, -1, window, cx),
+            .on_action(cx.listener(|this, _: &input::Previous, window, cx| match this.screen() {
+                "grid" => this.next_cell(0, -1, window, cx),
                 _ => this.next_field(-1, window, cx),
             }))
             .on_action(cx.listener(|this, _: &FindInPdf, _, cx| this.find_in_pdf(cx)))
@@ -1250,7 +1174,7 @@ impl Render for Root {
             .child(
                 div()
                     .absolute()
-                    .left(px(EDGE + SIDEBAR + EDGE))
+                    .left(px(left))
                     .right(px(EDGE))
                     .top(px(HEADER))
                     .bottom(px(EDGE))
@@ -1258,6 +1182,8 @@ impl Render for Root {
             )
             .child(self.header(window, cx))
             .child(self.sidebar(cx))
+            .when(ready, |d| d.child(self.insert_bar(cx)))
+            .children(self.render_popups(window.viewport_size(), cx))
             .children(self.render_menu(window, cx))
     }
 }
@@ -1266,39 +1192,35 @@ impl Render for Root {
 #[doc(hidden)]
 impl Root {
     pub fn show_problems(&mut self, cx: &mut Context<Self>) {
-        self.go_to(Side::Problems, cx);
+        self.open_popup(Body::Problems, None, cx);
     }
 
     pub fn show_problem(&mut self, rule: &str, cx: &mut Context<Self>) -> bool {
         let found = self.model.read(cx).problems().into_iter().find(|p| p.rule == rule);
         let Some(problem) = found else { return false };
         self.jump(&problem, cx);
-        self.go_to(Side::Problem(problem), cx);
+        self.open_popup(Body::Problem(problem), None, cx);
         true
     }
 
-    pub fn show_width(&mut self, cx: &mut Context<Self>) {
-        let Side::Grid(grid) = &self.side else { panic!("表が出ていない") };
-        let side = grid.width_side();
-        self.go_to(side, cx);
-    }
-
     pub fn show_options(&mut self, cx: &mut Context<Self>) {
-        self.go_to(Side::Options, cx);
+        self.open_popup(Body::Options, None, cx);
     }
 
     pub fn show_form(&mut self, task: Task, window: &mut Window, cx: &mut Context<Self>) {
         self.new_form(task, window, cx);
     }
 
-    pub fn show_menu(&mut self, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
-        match at {
-            Some(at) => self.source_menu(at, cx),
-            None => self.insert_menu(cx),
-        }
+    pub fn show_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.source_menu(at, cx);
     }
 
     pub fn has_pasted_url(&self) -> bool {
         self.pasted.is_some()
     }
+}
+
+/// 半角を1、全角を2とした長さ。
+fn columns(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
 }

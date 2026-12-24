@@ -88,15 +88,16 @@ impl Driver {
         self.shot(shot, cx).await;
         self.with(cx, |root, _, cx| {
             root.submit(cx);
-            assert_eq!(root.form_error(), None, "{task:?}");
+            assert_eq!(root.message(), None, "{task:?}");
             assert_eq!(root.screen(), "changes", "{task:?}");
         });
     }
 
     fn accept(&self, cx: &mut AsyncApp) {
         self.with(cx, |root, _, cx| {
+            let count = root.screens().len();
             root.accept(cx);
-            assert_eq!(root.screen(), "pdf", "変更が加わらない");
+            assert_eq!(root.screens().len() + 1, count, "変更が加わらない：{:?}", root.message());
         });
     }
 
@@ -174,14 +175,9 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     assert_eq!(driver.screen(cx), "pdf");
 
     // メニュー。
-    driver.with(cx, |root, _, cx| root.show_menu(None, cx));
-    driver.shot("04a-insert", cx).await;
-    driver.key("escape", cx);
     driver.go("\\begin{tabular}{lrr}", cx);
     pause(cx, 60).await;
-    driver.with(cx, |root, _, cx| {
-        root.show_menu(Some(gpui::point(gpui::px(500.), gpui::px(400.))), cx)
-    });
+    driver.with(cx, |root, _, cx| root.show_menu(gpui::point(gpui::px(500.), gpui::px(400.)), cx));
     driver.shot("04b-context", cx).await;
     driver.key("escape", cx);
     assert_eq!(driver.screen(cx), "pdf");
@@ -202,6 +198,17 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     assert_eq!(driver.screen(cx), "form");
     driver.key("escape", cx);
     assert_eq!(driver.text("report.tex", cx), text);
+    // 入力した内容は、閉じた後に戻せる。
+    assert_eq!(driver.screen(cx), "pdf");
+    driver.shot("07a-closed", cx).await;
+    driver.with(cx, |root, _, cx| {
+        root.reopen_closed(cx);
+        root.submit(cx);
+        assert_eq!(root.screen(), "changes", "{:?}", root.message());
+    });
+    driver.key("escape", cx);
+    driver.key("escape", cx);
+    popups(driver, cx).await;
 
     // 数式、参照、見出し、コード。
     driver.go("前処理を", cx);
@@ -249,6 +256,7 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     assert_eq!(driver.screen(cx), "width");
     driver.model(cx, |model, cx| model.undo(false, cx));
     assert_eq!(driver.text("report.tex", cx), kept);
+    pause(cx, 100).await;
     driver.key("escape", cx);
     driver.key("escape", cx);
 
@@ -398,6 +406,80 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
     driver.shot("27-created", cx).await;
     let copied = std::fs::read(made.join("report.tex")).unwrap();
     assert_eq!(copied, std::fs::read(fixture().join("report.tex")).unwrap(), "原本と違う");
+}
+
+/// 図・表・コードを同時に開き、順に加えて、取り消す。
+async fn popups(driver: &Driver, cx: &mut AsyncApp) {
+    let before = driver.text("report.tex", cx);
+    driver.go("産業用カメラ", cx);
+    pause(cx, 60).await;
+    driver.with(cx, |root, window, cx| {
+        root.edit_table(window, cx);
+        root.select_cell(2, 1, window, cx);
+        root.fill_cell("別の会社", window, cx);
+        root.confirm_table(cx);
+        assert_eq!(root.screen(), "changes", "{:?}", root.message());
+    });
+    driver.go("前処理を", cx);
+    driver.with(cx, |root, window, cx| {
+        root.show_form(Task::Figure, window, cx);
+        root.fill_field("file", "figures/other.png", window, cx);
+        root.fill_field("caption", "同時に開いた図", window, cx);
+        root.submit(cx);
+        root.show_form(Task::Code, window, cx);
+        root.fill_field("caption", "同時に開いたコード", window, cx);
+        // 同じものは増やさず、上へ移す。
+        root.show_form(Task::Figure, window, cx);
+        assert_eq!(root.screens(), ["form", "form", "grid"]);
+    });
+    driver.shot("07b-three", cx).await;
+    driver.with(cx, |root, _, cx| root.widen(true, cx));
+    driver.shot("07c-wide", cx).await;
+    let resize = |width: f32, height: f32, cx: &mut AsyncApp| {
+        driver.with(cx, |_, window, _| window.resize(gpui::size(gpui::px(width), gpui::px(height))))
+    };
+    for (width, height, name) in [(1280., 800., "07d-1280"), (820., 480., "07e-820")] {
+        resize(width, height, cx);
+        pause(cx, 300).await;
+        driver.shot(name, cx).await;
+    }
+    resize(1440., 900., cx);
+    // カーソルを動かすと、出している差分の場所も変わる。
+    driver.go("\\section{考察}", cx);
+    pause(cx, 100).await;
+    driver.accept(cx);
+    pause(cx, 100).await;
+    let text = driver.text("report.tex", cx);
+    let (figure, next) = (text.find("同時に開いた図").unwrap(), text.find("\\section{考察}"));
+    assert!(text.find("使用した器具を").unwrap() < figure && figure < next.unwrap(), "{text}");
+    // 上に図が入っても、表は元の表のまま。
+    driver.with(cx, |root, _, _| root.activate("grid"));
+    driver.accept(cx);
+    let text = driver.text("report.tex", cx);
+    assert!(text.contains("& 別の会社 & LED-80"), "{text}");
+    driver.with(cx, |root, _, cx| root.submit(cx));
+    // カーソルをコードの中へ動かすと、理由を出して入れない。
+    pause(cx, 60).await;
+    driver.model(cx, |model, cx| {
+        let edit = te_core::document::Edit::insert(0, "% 注釈\n");
+        model.edit(edit, false, cx);
+        model.show("report.tex", Some(5..5), cx);
+    });
+    pause(cx, 60).await;
+    driver.with(cx, |root, _, _| {
+        assert_eq!(root.screen(), "form");
+        assert_eq!(root.message(), Some("コメントの中には入れられません"));
+    });
+    for _ in 0..3 {
+        driver.model(cx, |model, cx| model.undo(false, cx));
+    }
+    assert_eq!(driver.text("report.tex", cx), before);
+    driver.key("escape", cx);
+    pause(cx, 60).await;
+    driver.with(cx, |root, _, cx| {
+        assert_eq!(root.screen(), "pdf");
+        root.forget(cx);
+    });
 }
 
 /// 長い文書で、1字を入れてから描き終わるまでと、調べ直しの時間を測る（`TE_MEASURE`）。

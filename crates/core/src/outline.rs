@@ -1,7 +1,7 @@
 //! 見出しと数式の編集。見出しの形はテンプレートのコマンドに任せる。
 
 use crate::document::{Document, Edit};
-use crate::index::{Index, Span, Syntax};
+use crate::index::{Index, Syntax};
 
 /// 引数の中に書いても、括弧や数式が壊れない文字か。
 pub fn check_text(text: &str) -> Result<(), &'static str> {
@@ -28,48 +28,10 @@ pub fn rename(index: &Index, heading: usize, title: &str) -> Result<Edit, &'stat
     Ok(Edit::new(heading.title.clone(), title.trim()))
 }
 
-/// 見出しから、同じか上の階層の次の見出しの前まで。
-pub fn section(text: &str, index: &Index, heading: usize) -> Span {
-    let this = &index.headings[heading];
-    let body = index.body(text.len());
-    let end = index.headings[heading + 1..]
-        .iter()
-        .find(|next| next.level <= this.level)
-        .map_or(body.end.max(this.span.end), |next| line_start(text, next.span.start));
-    line_start(text, this.span.start).max(body.start.min(this.span.start))..end
-}
-
 fn line_start(text: &str, at: usize) -> usize {
     let start = text[..at].rfind('\n').map_or(0, |found| found + 1);
     // 同じ行の前に何かあるときは、そこまで含めない。
     if text[start..at].trim().is_empty() { start } else { at }
-}
-
-/// 新しい見出しを、`after` の節の後ろに加える。`None` なら本文の終わり。
-pub fn insert(
-    text: &str,
-    index: &Index,
-    after: Option<usize>,
-    command: &str,
-    title: &str,
-    newline: &str,
-) -> Result<Edit, &'static str> {
-    check_text(title)?;
-    let at = match after {
-        Some(heading) => section(text, index, heading).end,
-        None => index.body(text.len()).end,
-    };
-    // 参考文献は、最後の節の後ろに置いたままにする。
-    let from = after.map_or(0, |heading| index.headings[heading].span.end);
-    let at = index
-        .environments
-        .iter()
-        .filter(|e| e.name == "thebibliography" && from <= e.span.start && e.span.end <= at)
-        .map(|e| line_start(text, e.span.start))
-        .min()
-        .unwrap_or(at);
-    let lead = if text[..at].ends_with('\n') || at == 0 { "" } else { newline };
-    Ok(Edit::insert(at, format!("{lead}\\{command}{{{}}}{newline}{newline}", title.trim())))
 }
 
 /// 見出しだけを消す。中身は前の節に残る。
@@ -139,6 +101,11 @@ pub fn formula(kind: Formula, label: &str, newline: &str) -> String {
     }
 }
 
+/// 数式の中に入れる、複数行の式。
+pub fn nested(newline: &str) -> String {
+    format!("\\begin{{aligned}}{newline}  a &= b \\\\{newline}  c &= d{newline}\\end{{aligned}}")
+}
+
 /// ラベルのない数式や図表に、ラベルを付ける。
 pub fn add_label(index: &Index, environment: usize, label: &str) -> Result<Edit, &'static str> {
     if label.is_empty() || label.contains(['{', '}', '\\', '%', '#', ',', '\n']) {
@@ -168,28 +135,9 @@ mod tests {
     }
 
     #[test]
-    fn a_new_heading_goes_before_the_references() {
-        let text = "\\section{a}\n本文\n\n\\begin{thebibliography}{9}\n\\end{thebibliography}\n";
-        let document = crate::document::Document::new(
-            text.into(),
-            crate::encoding::Encoding::Utf8,
-            Default::default(),
-        );
-        let index = Index::build(&document, &Syntax::default());
-        for after in [Some(0), None] {
-            let edit = insert(text, &index, after, "section", "b", "\n").unwrap();
-            assert_eq!(edit.range.start, text.find("\\begin").unwrap());
-        }
-    }
-
-    #[test]
     fn headings_change_in_place() {
         assert_eq!(run(|_, i| vec![rename(i, 1, "新").unwrap()]), TEXT.replace("{B}", "{新}"));
         assert_eq!(run(|t, i| vec![delete(t, i, 1)]), TEXT.replace("\\subsection{B}\n", ""));
-        let added = run(|t, i| vec![insert(t, i, Some(0), "section", "新", "\n").unwrap()]);
-        assert_eq!(added, TEXT.replace("\\section{C}", "\\section{新}\n\n\\section{C}"));
-        let last = run(|t, i| vec![insert(t, i, None, "section", "末", "\n").unwrap()]);
-        assert!(last.contains("c\n\\section{末}\n\n\\end{document}"));
     }
 
     #[test]

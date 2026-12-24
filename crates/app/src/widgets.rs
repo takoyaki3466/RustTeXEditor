@@ -17,8 +17,6 @@ const ICON_FONT: &str = "Segoe Fluent Icons";
 
 /// Segoe Fluent Icons の文字。
 pub mod glyph {
-    pub const TEMPLATE: &str = "\u{E8A5}";
-    pub const SETTINGS: &str = "\u{E713}";
     pub const WARNING: &str = "\u{E7BA}";
     pub const MINIMIZE: &str = "\u{E921}";
     pub const MAXIMIZE: &str = "\u{E922}";
@@ -32,6 +30,25 @@ pub mod glyph {
 
 pub fn icon(glyph: &'static str, size: f32) -> Div {
     div().flex_none().font_family(ICON_FONT).text_size(px(size)).line_height(px(size)).child(glyph)
+}
+
+/// 線の太さをそろえた、24×24 の絵。色は文字と同じになる。
+pub mod drawing {
+    pub const FIGURE: &str = include_str!("../assets/icons/figure.svg");
+    pub const TABLE: &str = include_str!("../assets/icons/table.svg");
+    pub const FORMULA: &str = include_str!("../assets/icons/formula.svg");
+    pub const CODE: &str = include_str!("../assets/icons/code.svg");
+    pub const LINK: &str = include_str!("../assets/icons/link.svg");
+    pub const HEADING: &str = include_str!("../assets/icons/heading.svg");
+    pub const REFERENCE: &str = include_str!("../assets/icons/reference.svg");
+    pub const BOOKS: &str = include_str!("../assets/icons/books.svg");
+    pub const SEARCH: &str = include_str!("../assets/icons/search.svg");
+    pub const TEMPLATE: &str = include_str!("../assets/icons/template.svg");
+    pub const SETTINGS: &str = include_str!("../assets/icons/settings.svg");
+}
+
+pub fn drawing(data: &str, size: f32, color: impl Into<gpui::Hsla>) -> gpui::Svg {
+    gpui::svg().data(data.as_bytes()).flex_none().size(px(size)).text_color(color.into())
 }
 
 struct Tip {
@@ -347,5 +364,13 @@ pub fn segment(
 }
 
 pub fn segments(theme: &Theme) -> Div {
-    div().flex().flex_none().gap(px(2.)).p(px(2.)).rounded(px(10.)).bg(theme.ink(0.06))
+    div()
+        .flex()
+        .flex_none()
+        .flex_wrap()
+        .max_w_full()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(10.))
+        .bg(theme.ink(0.06))
 }

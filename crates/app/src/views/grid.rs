@@ -1,32 +1,34 @@
 //! 表の編集。下書きの本文を変えていき、最後にまとめて変更を確認する。
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use gpui::{Context, Div, Entity, Window, div, prelude::*, px};
 use te_core::document::{Document, Edit};
 use te_core::index::{Index, Syntax, is_tabular};
 use te_core::table::{self, Align, Change, Table};
 
-use super::changes::Proposal;
-use super::form::Task;
-use super::{Root, Side};
+use super::Root;
+use super::changes::Source;
+use super::form::{Edits, Task};
+use super::popup::{Body, Popup};
 use crate::input::TextInput;
 use crate::theme::alpha;
 use crate::widgets::{button, input_box, link, segment, segments, source};
 
 pub struct Grid {
-    file: String,
-    revision: u64,
-    /// 元の本文での、表の環境の番号と始まり。
-    pub(super) number: usize,
-    start: usize,
+    /// 開いたときの表。
+    base: String,
+    /// 下書きの本文と、その中での表の始まり。
     draft: Document,
+    start: usize,
+    /// 下書きの、開いたときの長さ。
+    length: usize,
     syntax: Syntax,
     table: Table,
     row: usize,
     column: usize,
-    input: Entity<TextInput>,
-    error: Option<String>,
+    pub(super) input: Entity<TextInput>,
 }
 
 impl Grid {
@@ -36,25 +38,53 @@ impl Grid {
         Some(table::read(draft.text(), &index, number))
     }
 
-    fn change(&mut self, change: &Change) -> bool {
+    fn open(
+        document: &Document,
+        syntax: &Syntax,
+        span: Range<usize>,
+        input: Entity<TextInput>,
+    ) -> Option<Self> {
+        let (text, encoding) = (document.text().to_owned(), document.encoding());
+        let draft = Document::new(text, encoding, document.verbatim().clone());
+        Some(Self {
+            base: document.text()[span.clone()].to_owned(),
+            table: Self::read(&draft, syntax, span.start)?,
+            start: span.start,
+            length: draft.text().len(),
+            draft,
+            syntax: syntax.clone(),
+            row: 0,
+            column: 0,
+            input,
+        })
+    }
+
+    /// 下書きの表。
+    fn current(&self) -> &str {
+        let end = self.start + self.base.len() + self.draft.text().len() - self.length;
+        &self.draft.text()[self.start..end]
+    }
+
+    fn look(&self) -> Option<te_core::table::Look> {
+        let index = Index::build(&self.draft, &self.syntax);
+        super::looks::look_of(self.draft.text(), &index, &self.table)
+    }
+
+    pub(super) fn is_filled(&self, cx: &gpui::App) -> bool {
+        self.current() != self.base || self.input.read(cx).text().trim() != self.cell()
+    }
+
+    fn change(&mut self, change: &Change) -> Result<(), String> {
         match self.table.preview(&self.draft, &self.syntax, change) {
             Ok((edits, _)) => {
-                let done = self.draft.apply(edits, "表").is_ok();
+                self.draft.apply(edits, "表").map_err(|error| error.to_string())?;
                 if let Some(table) = Self::read(&self.draft, &self.syntax, self.start) {
                     self.table = table;
                 }
-                self.error = None;
-                done
+                Ok(())
             }
-            Err(message) => {
-                self.error = Some(message);
-                false
-            }
+            Err(message) => Err(message),
         }
-    }
-
-    pub(super) fn width_side(&self) -> Side {
-        Side::Width(self.file.clone(), self.number, self.revision)
     }
 
     fn cell(&self) -> &str {
@@ -95,39 +125,79 @@ impl Root {
             return;
         };
         let Some(number) = table_at(&index, model.cursor) else { return };
-        let table = table::read(document.text(), &index, number);
-        let draft = Document::new(
-            document.text().to_owned(),
-            document.encoding(),
-            document.verbatim().clone(),
-        );
-        let grid = Grid {
-            file: model.current.clone(),
-            revision: document.revision(),
-            number,
-            start: table.span.start,
-            draft,
-            syntax: project.syntax().clone(),
-            table,
-            row: 0,
-            column: 0,
-            input: input.clone(),
-            error: None,
+        let span = index.environments[number].span.clone();
+        let Some(grid) = Grid::open(document, project.syntax(), span.clone(), input.clone()) else {
+            return;
         };
+        let target = (model.current.clone(), span);
         let text = grid.cell().to_owned();
         input.update(cx, |input, cx| input.set_text(&text, window, cx));
-        self.go_to(Side::Grid(grid), cx);
+        self.open_popup(Body::Grid(grid), Some(target), cx);
+    }
+
+    /// 手を付けていない表は、ソースの変更に合わせて読み直す。
+    pub(super) fn reload_grids(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut old = Vec::new();
+        for popup in &self.popups {
+            let (Body::Grid(grid), Some((file, span))) = (&popup.body, self.target_of(popup, cx))
+            else {
+                continue;
+            };
+            let model = self.model.read(cx);
+            let Some(project) = &model.project else { continue };
+            let Some(document) = project.document(&file) else { continue };
+            if document.text()[span.clone()] != grid.base && !grid.is_filled(cx) {
+                old.push((
+                    popup.id,
+                    Grid::open(document, project.syntax(), span, grid.input.clone()),
+                ));
+            }
+        }
+        for (id, new) in old {
+            let Some(popup) = self.popups.iter_mut().find(|popup| popup.id == id) else { continue };
+            let (Body::Grid(grid), Some(mut new)) = (&mut popup.body, new) else { continue };
+            new.row = grid.row.min(new.table.rows.len().saturating_sub(1));
+            new.column = grid.column.min(new.table.columns.len().saturating_sub(1));
+            let text = new.cell().to_owned();
+            new.input.update(cx, |input, cx| input.set_text(&text, window, cx));
+            *grid = new;
+        }
+    }
+
+    fn grid(&self) -> Option<&Grid> {
+        match &self.active()?.body {
+            Body::Grid(grid) => Some(grid),
+            _ => None,
+        }
+    }
+
+    fn grid_mut(&mut self) -> Option<&mut Grid> {
+        match &mut self.active_mut()?.body {
+            Body::Grid(grid) => Some(grid),
+            _ => None,
+        }
+    }
+
+    /// 下書きを変え、できなければ理由を出す。
+    fn change_draft(&mut self, change: &Change) -> bool {
+        let Some(grid) = self.grid_mut() else { return false };
+        let result = grid.change(change);
+        let done = result.is_ok();
+        if let Some(popup) = self.active_mut() {
+            popup.message = result.err();
+        }
+        done
     }
 
     /// 入力中のセルを下書きに入れる。入れられなければ、理由を出してそのまま待つ。
     fn commit_cell(&mut self, cx: &mut Context<Self>) -> bool {
-        let Side::Grid(grid) = &mut self.side else { return false };
+        let Some(grid) = self.grid() else { return false };
         let text = grid.input.read(cx).text().trim().to_owned();
         if !grid.table.is_editable() || text == grid.cell() {
             return true;
         }
         let change = Change::Cell { row: grid.row, column: grid.column, text };
-        let done = grid.change(&change);
+        let done = self.change_draft(&change);
         cx.notify();
         done
     }
@@ -142,7 +212,7 @@ impl Root {
         if !self.commit_cell(cx) {
             return;
         }
-        let Side::Grid(grid) = &mut self.side else { return };
+        let Some(grid) = self.grid_mut() else { return };
         grid.row = row.min(grid.table.rows.len().saturating_sub(1));
         grid.column = column.min(grid.table.columns.len().saturating_sub(1));
         let (input, text) = (grid.input.clone(), grid.cell().to_owned());
@@ -159,7 +229,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Side::Grid(grid) = &self.side else { return };
+        let Some(grid) = self.grid() else { return };
         let columns = grid.table.columns.len().max(1) as isize;
         let at = (grid.row as isize + down) * columns + grid.column as isize + right;
         if (0..grid.table.rows.len() as isize * columns).contains(&at) {
@@ -172,7 +242,7 @@ impl Root {
     /// 通し確認用。選んだセルに入れる。
     #[doc(hidden)]
     pub fn fill_cell(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Side::Grid(grid) = &self.side else { panic!("表が出ていない") };
+        let grid = self.grid().expect("表が出ていない");
         grid.input.update(cx, |input, cx| input.set_text(text, window, cx));
     }
 
@@ -180,8 +250,8 @@ impl Root {
         if !self.commit_cell(cx) {
             return;
         }
-        let Side::Grid(grid) = &mut self.side else { return };
-        if grid.change(&change) {
+        if self.change_draft(&change) {
+            let Some(grid) = self.grid_mut() else { return };
             // 動かした行や列を、選んだままにする。
             match change {
                 Change::SwapRows(at) => grid.row = if grid.row == at { at + 1 } else { at },
@@ -204,28 +274,50 @@ impl Root {
         if !self.commit_cell(cx) {
             return;
         }
-        let Side::Grid(grid) = &mut self.side else { return };
-        let model = self.model.read(cx);
-        let Some(document) = model.project.as_ref().and_then(|p| p.document(&grid.file)) else {
-            return;
-        };
-        let (old, new) = (document.text(), grid.draft.text());
-        if document.revision() != grid.revision {
-            grid.error = Some("ソースが変わりました。もう一度開いてください".into());
-        } else if old == new {
-            grid.error = Some("変えるところはありません".into());
-        } else {
-            let edits = BTreeMap::from([(grid.file.clone(), vec![difference(old, new)])]);
-            return self.propose(Proposal::new("表を編集".into(), edits), true, cx);
-        }
-        cx.notify();
+        self.propose(Source::Body, cx);
     }
 
-    pub(super) fn render_grid(&self, grid: &Grid, cx: &mut Context<Self>) -> Div {
+    pub(super) fn grid_edits(
+        &self,
+        popup: &Popup,
+        grid: &Grid,
+        cx: &gpui::App,
+    ) -> Result<Edits, String> {
+        let (file, span) = self.target_of(popup, cx).ok_or("対象がソースからなくなりました")?;
+        let project = self.model.read(cx).project.as_ref();
+        let document = project.and_then(|p| p.document(&file)).ok_or("文書がありません")?;
+        let old = &document.text()[span.clone()];
+        if old != grid.base {
+            return Err("この表のソースが変わりました。閉じて、もう一度開いてください".into());
+        }
+        let mut edit = difference(old, grid.current());
+        if edit.range.is_empty() && edit.text.is_empty() {
+            return Err("変えるところはありません".into());
+        }
+        edit.range = span.start + edit.range.start..span.start + edit.range.end;
+        Ok(BTreeMap::from([(file, vec![edit])]))
+    }
+
+    /// 表のある所へ移り、題と置き方を開く。
+    fn edit_float_of_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.active().and_then(|popup| self.target_of(popup, cx));
+        let Some((file, span)) = target else { return };
+        self.model.update(cx, |model, cx| model.show(&file, Some(span.start..span.start), cx));
+        self.new_form(Task::EditFloat, window, cx);
+    }
+
+    pub fn show_width(&mut self, cx: &mut Context<Self>) {
+        let target = self.active().and_then(|popup| self.target_of(popup, cx));
+        if target.is_some() {
+            self.open_popup(Body::Width, target, cx);
+        }
+    }
+
+    pub(super) fn render_grid(&self, popup: &Popup, grid: &Grid, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let table = &grid.table;
         if let Some(reason) = table.locked {
-            return self.panel("表", cx).child(div().px(px(12.)).child(reason));
+            return div().px(px(12.)).pb(px(8.)).child(reason);
         }
         let rows = table
             .rows
@@ -262,7 +354,7 @@ impl Root {
                                 .bg(if on { alpha(theme.accent, 0.20) } else { theme.ink(0.04) })
                                 .when(!on, |d| d.hover(move |style| style.bg(hover)))
                                 .child(div().min_w_0().truncate().child(source(text)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
+                                .on_click(Self::act(popup, cx, move |this, window, cx| {
                                     this.select_cell(number, column, window, cx);
                                 })),
                         )
@@ -275,8 +367,10 @@ impl Root {
         let mut action = |label: &'static str, change: Option<Change>| {
             serial += 1;
             change.map(|change| {
-                button(("table-action", serial), label, false, &theme).on_click(cx.listener(
-                    move |this, _, window, cx| this.change_table(change.clone(), window, cx),
+                button(("table-action", serial), label, false, &theme).on_click(Self::act(
+                    popup,
+                    cx,
+                    move |this, window, cx| this.change_table(change.clone(), window, cx),
                 ))
             })
         };
@@ -309,15 +403,16 @@ impl Root {
         };
         let align = table.columns.get(column).and_then(|column| column.align());
         let aligns = [(Align::Left, "左"), (Align::Center, "中央"), (Align::Right, "右")];
-        let number = grid.number;
-        let (file, revision) = (grid.file.clone(), grid.revision);
-        self.panel("表を編集", cx)
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .children(grid.look().map(|look| self.grid_look(popup, &look, cx)))
             .child(
                 div()
                     .id("grid")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_scroll()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .px(px(12.))
                     .flex()
                     .flex_col()
@@ -331,7 +426,9 @@ impl Root {
                     .flex_col()
                     .gap(px(10.))
                     .child(line("セル").child(input_box(&grid.input, &theme, cx)))
-                    .children(grid.error.clone().map(|e| div().text_color(theme.danger).child(e)))
+                    .children(
+                        popup.message.clone().map(|e| div().text_color(theme.danger).child(e)),
+                    )
                     .child(match row_actions {
                         Some(actions) => line("行").child(
                             div()
@@ -359,7 +456,7 @@ impl Root {
                         d.child(line("配置").child(segments(&theme).children(
                             aligns.into_iter().enumerate().map(|(at, (kind, name))| {
                                 segment(("align", at), name, align == Some(kind), &theme).on_click(
-                                    cx.listener(move |this, _, window, cx| {
+                                    Self::act(popup, cx, move |this, window, cx| {
                                         this.change_table(
                                             Change::Align { column, align: kind },
                                             window,
@@ -377,21 +474,22 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(16.))
-                    .child(link("float", "題と置き方", &theme).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.new_form(Task::EditFloat, window, cx);
-                        },
+                    .child(link("float", "題と置き方", &theme).on_click(Self::act(
+                        popup,
+                        cx,
+                        |this, window, cx| this.edit_float_of_grid(window, cx),
                     )))
-                    .child(link("width", "幅を収める", &theme).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.go_to(Side::Width(file.clone(), number, revision), cx);
-                        },
+                    .child(link("width", "幅を収める", &theme).on_click(Self::act(
+                        popup,
+                        cx,
+                        |this, _, cx| this.show_width(cx),
                     )))
                     .child(div().flex_1())
-                    .child(
-                        button("confirm", "変更を確認", true, &theme)
-                            .on_click(cx.listener(|this, _, _, cx| this.confirm_table(cx))),
-                    ),
+                    .child(button("confirm", "変更を確認", false, &theme).on_click(Self::act(
+                        popup,
+                        cx,
+                        |this, _, cx| this.confirm_table(cx),
+                    ))),
             )
     }
 }

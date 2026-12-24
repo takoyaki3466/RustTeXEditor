@@ -8,6 +8,8 @@ use gpui::{
 use te_core::engine::ENGINES;
 
 use super::Root;
+use super::changes::Source;
+use super::popup::Popup;
 use crate::settings::ThemeMode;
 use crate::widgets::{button, link, row, segment, segments, slider, switch};
 
@@ -32,7 +34,7 @@ impl Root {
             .child(text.into())
     }
 
-    pub(super) fn render_options(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_options(&self, popup: &Popup, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let settings = self.model.read(cx).settings.clone();
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -130,20 +132,15 @@ impl Root {
             )
             .into_any_element(),
         );
-        rows.extend(self.document_options(cx));
-        self.panel("設定", cx).child(
-            div()
-                .id("options")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .children(rows),
-        )
+        rows.extend(self.document_options(popup, cx));
+        div()
+            .flex()
+            .flex_col()
+            .children(rows)
+            .children(popup.message.clone().map(|text| div().px(px(12.)).child(text)))
     }
 
-    fn document_options(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn document_options(&self, popup: &Popup, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = self.theme;
         let model = self.model.read(cx);
         let Some(project) = &model.project else { return Vec::new() };
@@ -223,8 +220,8 @@ impl Root {
         let history = project.history().entry;
         if !history.is_empty() {
             rows.push(Self::title("変更の記録").into_any_element());
-            let more = history.len() > self.limit;
-            for (number, entry) in history.into_iter().rev().take(self.limit).enumerate() {
+            let more = history.len() > popup.limit;
+            for (number, entry) in history.into_iter().rev().take(popup.limit).enumerate() {
                 let files =
                     entry.file.iter().map(|file| file.path.clone()).collect::<Vec<_>>().join("、");
                 rows.push(
@@ -234,14 +231,14 @@ impl Root {
                         files,
                         &theme,
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.restore(&entry, cx);
+                    .on_click(Self::act(popup, cx, move |this, _, cx| {
+                        this.propose(Source::Restore(entry.clone()), cx);
                     }))
                     .into_any_element(),
                 );
             }
             if more {
-                rows.push(self.more(cx).into_any_element());
+                rows.push(self.more(popup, cx).into_any_element());
             }
         }
         rows
@@ -270,22 +267,6 @@ impl Root {
             .when(on, |d| d.bg(self.theme.ink(0.08)))
             .when(!on, |d| d.hover(move |style| style.bg(hover)))
             .child(label)
-    }
-
-    fn restore(&mut self, entry: &te_core::project::HistoryEntry, cx: &mut Context<Self>) {
-        let edits =
-            self.model.read(cx).project.as_ref().map(|project| project.restore_edits(entry));
-        match edits {
-            Some(Ok(edits)) if !edits.is_empty() => {
-                let title = format!("「{}」の前に戻す", entry.label);
-                self.propose(super::changes::Proposal::new(title, edits), false, cx);
-            }
-            Some(Err(error)) => {
-                log::error!("戻せない: {error}");
-                self.model.update(cx, |model, cx| model.say("記録を読めないため、戻せません", cx));
-            }
-            _ => self.model.update(cx, |model, cx| model.say("いまの内容と同じです", cx)),
-        }
     }
 
     fn choose_tex(&mut self, cx: &mut Context<Self>) {
@@ -337,34 +318,16 @@ impl Root {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.model
                                 .update(cx, |model, cx| model.decide_encoding(&file, encoding, cx));
-                            let left = this
-                                .model
-                                .read(cx)
-                                .project
-                                .as_ref()
-                                .is_some_and(|p| !p.undecided.is_empty());
-                            if !left {
-                                this.show_pdf(cx);
-                            }
                             cx.notify();
                         }))
                         .into_any_element(),
                 );
             }
         }
-        self.panel("読める文を選んでください", cx).child(
-            div()
-                .id("encodings")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .children(rows),
-        )
+        div().flex().flex_col().children(rows)
     }
 
     pub(super) fn done_button(&self, label: &'static str) -> gpui::Stateful<Div> {
-        button("done", label, true, &self.theme)
+        button("done", label, false, &self.theme)
     }
 }

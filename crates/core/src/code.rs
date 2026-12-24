@@ -302,6 +302,28 @@ pub fn style_name(language: Language) -> String {
     format!("code-{}", language.minted())
 }
 
+/// 文書がコードの見た目として決めているもの。`\lstset` を、書いた順に重ねる。
+pub fn document_style<'a>(parts: impl Iterator<Item = (&'a str, &'a Index)>) -> Style {
+    let mut style = Style { numbers: false, frame: false, wrap: false, ..Style::default() };
+    for (text, index) in parts {
+        for call in index.settings.iter().filter(|call| call.name == "lstset") {
+            let Some(argument) = call.required(0) else { continue };
+            for part in text[argument.span.clone()].split(',') {
+                let Some((name, value)) = part.split_once('=') else { continue };
+                let value = value.trim();
+                let on = !matches!(value, "none" | "false" | "{}" | "");
+                match name.trim() {
+                    "numbers" => style.numbers = on,
+                    "frame" => style.frame = on,
+                    "breaklines" => style.wrap = on,
+                    _ => {}
+                }
+            }
+        }
+    }
+    style
+}
+
 /// 見た目の定義を足すか、書き換える編集。
 pub fn set_style(
     text: &str,
@@ -388,5 +410,14 @@ mod tests {
         assert_eq!(result.matches("numbers=none").count(), 1);
         assert!(result.contains("{code-python}") && result.contains("{code-c}"));
         assert!(index(result).problems.is_empty());
+    }
+
+    #[test]
+    fn the_document_decides_the_look() {
+        let text =
+            "\\lstset{basicstyle=\\ttfamily,numbers=left,frame=single}\n\\lstset{frame=none}";
+        let index = index(text);
+        let style = document_style([(text, &index)].into_iter());
+        assert!(style.numbers && !style.frame && !style.wrap);
     }
 }

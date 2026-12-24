@@ -9,7 +9,8 @@ use te_core::project::Project;
 use te_core::rules::{Basis, Severity, Status};
 use te_core::template::{self, Package, Report};
 
-use super::{Root, Side};
+use super::Root;
+use super::popup::{Body, Popup};
 use crate::model::now;
 use crate::widgets::{self, button, link, row, switch};
 
@@ -22,8 +23,18 @@ pub struct Detail {
     trying: bool,
 }
 
+impl Detail {
+    pub(super) fn name(&self) -> &str {
+        &self.package.manifest.name
+    }
+
+    pub(super) fn key(&self) -> String {
+        self.package.key()
+    }
+}
+
 impl Root {
-    pub(super) fn render_templates(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_templates(&self, popup: &Popup, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let packages = &self.packages;
         let rows = packages
@@ -42,48 +53,43 @@ impl Root {
                 } else {
                     package.manifest.name.clone()
                 };
-                row(("package", number), name, state, &theme)
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_package(number, cx)))
+                row(("package", number), name, state, &theme).on_click(Self::act(
+                    popup,
+                    cx,
+                    move |this, _, cx| {
+                        this.open_package(number, cx);
+                    },
+                ))
             })
             .collect::<Vec<_>>();
-        self.panel("テンプレート", cx)
-            .child(
-                div()
-                    .id("packages")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(rows),
-            )
-            .child(
-                div()
-                    .px(px(12.))
-                    .flex()
-                    .gap(px(16.))
-                    .child(link("import-zip", "zip を取り込む", &theme).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.pick(false, cx, |this, path, cx| this.import(path, cx));
-                        },
-                    )))
-                    .child(link("import-folder", "フォルダを取り込む", &theme).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.pick(true, cx, |this, path, cx| this.import(path, cx));
-                        }),
-                    )),
-            )
+        div().flex().flex_col().gap(px(8.)).child(div().flex().flex_col().children(rows)).child(
+            div()
+                .px(px(12.))
+                .pb(px(6.))
+                .flex()
+                .gap(px(16.))
+                .child(link("import-zip", "zip を取り込む", &theme).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.pick(false, cx, |this, path, cx| this.import(path, cx));
+                    },
+                )))
+                .child(link("import-folder", "フォルダを取り込む", &theme).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.pick(true, cx, |this, path, cx| this.import(path, cx));
+                    },
+                ))),
+        )
     }
 
     pub fn show_templates(&mut self, cx: &mut Context<Self>) {
         self.packages = self.model.read(cx).library.list();
-        self.go_to(Side::Templates, cx);
+        self.open_popup(Body::Templates, None, cx);
     }
 
     pub fn open_package(&mut self, number: usize, cx: &mut Context<Self>) {
         if let Some(package) = self.packages.get(number).cloned() {
             let detail = self.detail(package, cx);
-            self.go_to(Side::Template(detail), cx);
+            self.open_popup(Body::Template(detail), None, cx);
         }
     }
 
@@ -97,21 +103,26 @@ impl Root {
         let work = cx.background_executor().spawn(async move { library.import(&path, now()) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |this, cx| this.replace_package(result, cx));
+            let _ = this.update(cx, |this, cx| this.replace_package(None, result, cx));
         })
         .detach();
     }
 
     /// 読み直したテンプレートに差し替える。
-    fn replace_package(&mut self, result: std::io::Result<Package>, cx: &mut Context<Self>) {
+    fn replace_package(
+        &mut self,
+        id: Option<usize>,
+        result: std::io::Result<Package>,
+        cx: &mut Context<Self>,
+    ) {
         match result {
             Ok(package) => {
                 self.packages = self.model.read(cx).library.list();
                 let detail = self.detail(package, cx);
-                if matches!(self.side, Side::Template(_)) {
-                    self.side = Side::Template(detail);
-                } else {
-                    self.go_to(Side::Template(detail), cx);
+                let old = self.popups.iter_mut().find(|popup| Some(popup.id) == id);
+                match old {
+                    Some(popup) => popup.body = Body::Template(detail),
+                    None => _ = self.open_popup(Body::Template(detail), None, cx),
                 }
             }
             Err(error) => self.model.update(cx, |model, cx| model.say(error.to_string(), cx)),
@@ -119,7 +130,12 @@ impl Root {
         cx.notify();
     }
 
-    pub(super) fn render_template(&self, detail: &Detail, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_template(
+        &self,
+        popup: &Popup,
+        detail: &Detail,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = self.theme;
         let package = &detail.package;
         let manifest = &package.manifest;
@@ -191,7 +207,7 @@ impl Root {
                         .when(!approved, |d| {
                             d.child(
                                 switch(("rule", number), "この決まりを使う", on, &theme).on_click(
-                                    cx.listener(move |this, _, _, cx| {
+                                    Self::act(popup, cx, move |this, _, cx| {
                                         let status =
                                             if on { Status::Unverified } else { Status::Verified };
                                         this.set_rule(&id, status, cx);
@@ -221,19 +237,19 @@ impl Root {
             let label = if detail.trying { "作成中" } else { "試しに PDF を作る" };
             links.push(
                 link("trial", label, &theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.try_package(cx)))
+                    .on_click(Self::act(popup, cx, |this, _, cx| this.try_package(cx)))
                     .into_any_element(),
             );
         }
         if !approved {
             links.push(
                 link("ask", "AI に渡す資料を書き出す", &theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.export_request(cx)))
+                    .on_click(Self::act(popup, cx, |this, _, cx| this.export_request(cx)))
                     .into_any_element(),
             );
             links.push(
                 link("answer", "AI の答えを取り込む", &theme)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(Self::act(popup, cx, |this, _, cx| {
                         this.pick(true, cx, |this, path, cx| this.import_answer(path, cx));
                     }))
                     .into_any_element(),
@@ -245,8 +261,8 @@ impl Root {
         if approved && ready && !using {
             links.push(
                 link("use", "この文書に使う", &theme)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let Side::Template(detail) = &this.side else { return };
+                    .on_click(Self::act(popup, cx, |this, _, cx| {
+                        let Some(detail) = this.detail_open() else { return };
                         let key = detail.package.key();
                         this.model.update(cx, |model, cx| model.use_template(Some(key), cx));
                         cx.notify();
@@ -257,7 +273,7 @@ impl Root {
         if using {
             links.push(
                 link("unuse", "この文書に使うのをやめる", &theme)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(Self::act(popup, cx, |this, _, cx| {
                         this.model.update(cx, |model, cx| model.use_template(None, cx));
                         cx.notify();
                     }))
@@ -267,32 +283,27 @@ impl Root {
         let main = if !approved {
             detail.report.passed().then(|| {
                 self.done_button("承認する")
-                    .on_click(cx.listener(|this, _, _, cx| this.approve(cx)))
+                    .on_click(Self::act(popup, cx, |this, _, cx| this.approve(cx)))
             })
         } else if package.has_original() {
             Some(
                 self.done_button("文書を作る")
-                    .on_click(cx.listener(|this, _, _, cx| this.create_document(cx))),
+                    .on_click(Self::act(popup, cx, |this, _, cx| this.create_document(cx))),
             )
         } else {
-            Some(button("fill", "配布物の zip を選ぶ", true, &theme).on_click(cx.listener(
-                |this, _, _, cx| {
+            Some(button("fill", "配布物の zip を選ぶ", false, &theme).on_click(Self::act(
+                popup,
+                cx,
+                |this, _, cx| {
                     this.pick(false, cx, |this, path, cx| this.fill(path, cx));
                 },
             )))
         };
-        self.panel(manifest.name.clone(), cx)
-            .child(
-                div()
-                    .id("template")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .children(body),
-            )
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(div().flex().flex_col().gap(px(4.)).children(body))
             .child(
                 div()
                     .pl(px(12.))
@@ -312,31 +323,49 @@ impl Root {
             )
     }
 
+    fn detail_open(&self) -> Option<&Detail> {
+        match &self.active()?.body {
+            Body::Template(detail) => Some(detail),
+            _ => None,
+        }
+    }
+
+    fn detail_mut(&mut self) -> Option<&mut Detail> {
+        match &mut self.active_mut()?.body {
+            Body::Template(detail) => Some(detail),
+            _ => None,
+        }
+    }
+
+    fn active_id(&self) -> Option<usize> {
+        self.active().map(|popup| popup.id)
+    }
+
     fn set_rule(&mut self, id: &str, status: Status, cx: &mut Context<Self>) {
-        let Side::Template(detail) = &self.side else { return };
+        let Some(detail) = self.detail_open() else { return };
         let result = template::set_status(&detail.package, id, status);
-        self.replace_package(result, cx);
+        self.replace_package(self.active_id(), result, cx);
     }
 
     pub fn approve(&mut self, cx: &mut Context<Self>) {
         let library = self.model.read(cx).library.clone();
-        let Side::Template(detail) = &mut self.side else { return };
+        let Some(detail) = self.detail_mut() else { return };
         let mut package = detail.package.clone();
         let result = library
             .register(&mut package, &detail.report, now())
             .and_then(|()| Package::load(&package.folder));
-        self.replace_package(result, cx);
+        self.replace_package(self.active_id(), result, cx);
     }
 
     pub fn fill(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let library = self.model.read(cx).library.clone();
-        let Side::Template(detail) = &self.side else { return };
-        let package = detail.package.clone();
+        let Some(detail) = self.detail_open() else { return };
+        let (id, package) = (self.active_id(), detail.package.clone());
         let work =
             cx.background_executor().spawn(async move { library.fill_original(&package, &path) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |this, cx| this.replace_package(result, cx));
+            let _ = this.update(cx, |this, cx| this.replace_package(id, result, cx));
         })
         .detach();
     }
@@ -361,13 +390,13 @@ impl Root {
     }
 
     fn create_document(&mut self, cx: &mut Context<Self>) {
-        let Side::Template(detail) = &self.side else { return };
+        let Some(detail) = self.detail_open() else { return };
         let name = detail.package.manifest.name.clone();
         self.ask_folder(&name, cx, |this, path, cx| this.create_at(path, cx));
     }
 
     pub fn create_at(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let Side::Template(detail) = &self.side else { return };
+        let Some(detail) = self.detail_open() else { return };
         match detail.package.create_document(&path) {
             Ok(root) => self.open_path(root, cx),
             Err(error) => self.model.update(cx, |model, cx| model.say(error.to_string(), cx)),
@@ -375,7 +404,7 @@ impl Root {
     }
 
     fn export_request(&mut self, cx: &mut Context<Self>) {
-        let Side::Template(detail) = &self.side else { return };
+        let Some(detail) = self.detail_open() else { return };
         let package = detail.package.clone();
         let name = format!("{} AI への依頼", package.manifest.name);
         self.ask_folder(&name, cx, move |this, path, cx| {
@@ -392,15 +421,15 @@ impl Root {
     }
 
     pub fn import_answer(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let Side::Template(detail) = &self.side else { return };
+        let Some(detail) = self.detail_open() else { return };
         let result = self.model.read(cx).library.import_answer(&detail.package, &path, now());
-        self.replace_package(result, cx);
+        self.replace_package(self.active_id(), result, cx);
     }
 
     /// 一時フォルダに文書を作り、PDF になるか確かめる。外部プログラムは動かさない。
     pub fn try_package(&mut self, cx: &mut Context<Self>) {
         let tex = self.model.read(cx).settings.tex.clone();
-        let Side::Template(detail) = &mut self.side else { return };
+        let Some(detail) = self.detail_mut() else { return };
         if detail.trying {
             return;
         }
@@ -421,9 +450,11 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                if let Side::Template(detail) = &mut this.side
-                    && detail.package.key() == key
-                {
+                let details = this.popups.iter_mut().filter_map(|popup| match &mut popup.body {
+                    Body::Template(detail) => Some(detail),
+                    _ => None,
+                });
+                if let Some(detail) = { details }.find(|detail| detail.key() == key) {
                     detail.trying = false;
                     detail.trial = Some(result);
                     cx.notify();
@@ -436,7 +467,7 @@ impl Root {
 
     #[doc(hidden)]
     pub fn package_name(&self) -> Option<&str> {
-        let Side::Template(detail) = &self.side else { return None };
+        let detail = self.detail_open()?;
         Some(&detail.package.manifest.name)
     }
 
@@ -447,7 +478,7 @@ impl Root {
 
     #[doc(hidden)]
     pub fn trial_result(&self) -> Option<bool> {
-        let Side::Template(detail) = &self.side else { return None };
+        let detail = self.detail_open()?;
         detail.trial.as_ref().map(Result::is_ok)
     }
 }

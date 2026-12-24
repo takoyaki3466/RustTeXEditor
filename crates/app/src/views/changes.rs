@@ -5,49 +5,42 @@ use te_core::diagnostics::{Diagnostic, Origin};
 use te_core::document::{self, Hunk};
 use te_core::fixes::Fix;
 use te_core::index::is_tabular;
-use te_core::project::AssetKind;
+use te_core::project::{AssetKind, HistoryEntry};
 use te_core::rules::Severity;
 
 use super::form::Edits;
-use super::{Root, Side};
+use super::popup::{Body, Popup};
+use super::{PAGE, Root};
 use crate::editor::FONT;
 use crate::theme::alpha;
-use crate::widgets::{button, glyph, icon, input_box, link, row, segment, segments, source};
+use crate::widgets::{button, glyph, icon, input_box, row, segment, segments, source};
+
+/// 差分のもと。本文が変わったら、ここから作り直す。
+#[derive(Clone)]
+pub(super) enum Source {
+    /// ポップアップの入力欄や表。
+    Body,
+    /// この名前の直し方。
+    Fix(String),
+    /// 前の内容に戻す。
+    Restore(HistoryEntry),
+    /// 本文に写したコードを、元のファイルから写し直す。
+    Refresh,
+}
 
 /// 確認を待っている変更。
 pub struct Proposal {
-    title: String,
+    pub(super) title: String,
     risk: String,
     package: Option<String>,
     pub(super) edits: Edits,
     files: Vec<(String, Vec<Hunk>)>,
-    /// 見せたときの本文の番号。
-    revisions: Vec<Option<u64>>,
+    pub(super) source: Source,
+    /// 作ったときの、本文の番号とカーソルの位置。
+    pub(super) stamp: Stamp,
 }
 
-impl Proposal {
-    pub(super) fn new(title: String, edits: Edits) -> Self {
-        Self {
-            title,
-            risk: String::new(),
-            package: None,
-            edits,
-            files: Vec::new(),
-            revisions: Vec::new(),
-        }
-    }
-
-    fn from_fix(fix: &Fix) -> Self {
-        Self {
-            title: fix.label.clone(),
-            risk: fix.risk.clone(),
-            package: fix.package.clone(),
-            edits: fix.edits.clone(),
-            files: Vec::new(),
-            revisions: Vec::new(),
-        }
-    }
-}
+pub(super) type Stamp = (Vec<(String, u64)>, String, usize);
 
 const KINDS: [&str; 8] = ["見出し", "図", "表", "数式", "ラベル", "URL", "コード", "ファイル"];
 
@@ -64,45 +57,101 @@ struct Hit {
 }
 
 impl Root {
-    /// 変更の前後を見せる。`checked` なら、変更禁止の部分に触れないことを確かめる。
-    pub(super) fn propose(
-        &mut self,
-        mut proposal: Proposal,
-        checked: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn stamp(&self, cx: &gpui::App) -> Stamp {
         let model = self.model.read(cx);
-        let Some(project) = &model.project else { return };
-        let mut problem = None;
-        if checked
-            && let Some(Err(message)) = model.with_rules(|rules| rules.allows(&proposal.edits))
-        {
-            problem = Some(message.to_owned());
-        }
-        for (path, edits) in &proposal.edits {
-            let Some(document) = project.document(path) else { continue };
-            let length = document.text().len();
-            match document.preview(edits, 0..length) {
-                Ok(preview) => {
-                    // 前後の本文から作った差分なので、書き換える所がすべて見える。
-                    let hunks = document::hunks(document.text(), &preview.text);
-                    proposal.files.push((path.clone(), hunks));
-                }
-                Err(error) => problem = Some(error.to_string()),
-            }
-        }
-        if let Some(message) = problem {
-            return self.model.update(cx, |model, cx| model.say(message, cx));
-        }
-        proposal.revisions = self.revisions(&proposal.edits, cx);
-        self.go_to(Side::Changes(proposal), cx);
+        let files = model.project.iter().flat_map(|project| &project.files);
+        let revisions = files.map(|(path, file)| (path.clone(), file.document.revision()));
+        (revisions.collect(), model.current.clone(), model.cursor)
     }
 
-    pub(super) fn render_changes(&self, proposal: &Proposal, cx: &mut Context<Self>) -> Div {
+    /// 変更の前後を作る。直し方と記録のほかは、変更禁止の部分に触れないことを確かめる。
+    pub(super) fn make(
+        &self,
+        popup: &Popup,
+        source: Source,
+        cx: &gpui::App,
+    ) -> Result<Proposal, String> {
+        let model = self.model.read(cx);
+        let project = model.project.as_ref().ok_or("文書がありません")?;
+        let (mut risk, mut package) = (String::new(), None);
+        let (title, edits) = match &source {
+            Source::Body => match &popup.body {
+                Body::Form(form) => (form.title.clone(), self.edits_of(popup, form, cx)?),
+                Body::Grid(grid) => ("表を編集".into(), self.grid_edits(popup, grid, cx)?),
+                _ => return Err("変えるところはありません".into()),
+            },
+            Source::Fix(label) => {
+                let fixes = match &popup.body {
+                    Body::Problem(problem) => model.fixes(problem),
+                    _ => self.width_fixes(popup, cx),
+                };
+                let fix = fixes.into_iter().find(|fix| fix.label == *label);
+                let fix = fix.ok_or("この直し方は、もう使えません")?;
+                (risk, package) = (fix.risk, fix.package);
+                (fix.label, fix.edits)
+            }
+            Source::Restore(entry) => {
+                let edits = project.restore_edits(entry).map_err(|error| {
+                    log::error!("戻せない: {error}");
+                    "記録を読めないため、戻せません"
+                })?;
+                if edits.is_empty() {
+                    return Err("いまの内容と同じです".into());
+                }
+                (format!("「{}」の前に戻す", entry.label), edits)
+            }
+            Source::Refresh => ("コードを写し直す".into(), self.refresh_edits(popup, cx)?),
+        };
+        if matches!(source, Source::Body | Source::Refresh)
+            && let Some(Err(message)) = model.with_rules(|rules| rules.allows(&edits))
+        {
+            return Err(message.to_owned());
+        }
+        let mut files = Vec::new();
+        for (path, edits) in &edits {
+            let Some(document) = project.document(path) else { continue };
+            let preview = document.preview(edits, 0..document.text().len());
+            let preview = preview.map_err(|error| error.to_string())?;
+            // 前後の本文から作った差分なので、書き換える所がすべて見える。
+            files.push((path.clone(), document::hunks(document.text(), &preview.text)));
+        }
+        Ok(Proposal { title, risk, package, edits, files, source, stamp: self.stamp(cx) })
+    }
+
+    /// 操作中のポップアップの中身を、変更の確認に切り替える。
+    pub(super) fn propose(&mut self, source: Source, cx: &mut Context<Self>) {
+        let Some(popup) = self.active() else { return };
+        let result = self.make(popup, source.clone(), cx);
+        let stamp = self.stamp(cx);
+        let focus = self.focus.clone();
+        let Some(popup) = self.active_mut() else { return };
+        match result {
+            Ok(proposal) => {
+                popup.proposal = Some(proposal);
+                popup.message = None;
+                popup.refused = None;
+                popup.limit = PAGE;
+                // 確認を待つ間の入力は、ソースに入れない。
+                self.refocus = Some(focus);
+            }
+            Err(message) => {
+                popup.message = Some(message);
+                popup.refused = Some((source, stamp));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_changes(
+        &self,
+        popup: &Popup,
+        proposal: &Proposal,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = self.theme;
         let several = proposal.files.len() > 1;
         let mut blocks = Vec::new();
-        let mut left = self.limit * 10;
+        let mut left = popup.limit * 2;
         let mut more = false;
         for (path, hunks) in &proposal.files {
             if several {
@@ -113,8 +162,8 @@ impl Root {
                     more = true;
                     break;
                 }
-                left = left.saturating_sub(hunk.lines.len());
-                let lines = hunk.lines.iter().map(|(side, text)| {
+                more |= hunk.lines.len() > left;
+                let lines = hunk.lines.iter().take(left).map(|(side, text)| {
                     let (mark, back) = match side {
                         document::Side::Same => (" ", None),
                         document::Side::Removed => ("−", Some(alpha(theme.danger, 0.14))),
@@ -139,6 +188,7 @@ impl Root {
                         .font_family(FONT)
                         .children(lines),
                 );
+                left = left.saturating_sub(hunk.lines.len());
             }
         }
         let package = proposal.package.as_ref().map(|name| format!("{name} を読み込みます"));
@@ -146,72 +196,58 @@ impl Root {
             .into_iter()
             .chain((!proposal.risk.is_empty()).then(|| proposal.risk.clone()))
             .collect();
-        self.panel(proposal.title.clone(), cx)
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
             .children(notes.into_iter().map(|note| div().px(px(12.)).child(note)))
+            .children(blocks)
+            .when(more, |d| d.child(self.more(popup, cx)))
             .child(
-                div()
-                    .id("changes")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .children(blocks)
-                    .when(more, |d| d.child(self.more(cx))),
+                self.footer(popup)
+                    .child(button("back", "戻る", false, &theme).on_click(Self::act(
+                        popup,
+                        cx,
+                        |this, _, cx| this.go_back(cx),
+                    )))
+                    .child(button("accept", "変更を加える", false, &theme).on_click(Self::act(
+                        popup,
+                        cx,
+                        |this, _, cx| this.accept(cx),
+                    ))),
             )
-            .child(
-                div().flex().justify_end().child(
-                    button("accept", "変更する", true, &theme)
-                        .on_click(cx.listener(|this, _, _, cx| this.accept(cx))),
-                ),
-            )
-    }
-
-    fn revisions(&self, edits: &Edits, cx: &gpui::App) -> Vec<Option<u64>> {
-        let project = self.model.read(cx).project.as_ref();
-        edits.keys().map(|path| Some(project?.document(path)?.revision())).collect()
     }
 
     pub fn accept(&mut self, cx: &mut Context<Self>) {
-        let Side::Changes(proposal) = &self.side else { return };
+        let stamp = self.stamp(cx);
+        let Some(popup) = self.active_mut() else { return };
+        let Some(proposal) = &popup.proposal else { return };
         // 見せた差分と違うものは、加えない。
-        if proposal.revisions != self.revisions(&proposal.edits, cx) {
-            let message = "ソースが変わりました。もう一度開いてください";
-            return self.model.update(cx, |model, cx| model.say(message, cx));
+        if proposal.stamp != stamp {
+            popup.message = Some("ソースが変わったため、差分を作り直しています".into());
+            return cx.notify();
         }
         let (edits, title) = (proposal.edits.clone(), proposal.title.clone());
-        let file = self.model.read(cx).current.clone();
-        let at = edits
-            .get(&file)
-            .or(edits.values().next())
-            .and_then(|e| e.first())
-            .map(|e| e.range.start);
-        let target = if edits.contains_key(&file) {
-            file
-        } else {
-            edits.keys().next().cloned().unwrap_or_default()
-        };
-        let done = self.model.update(cx, |model, cx| {
-            let done = model.apply(edits, &title, cx);
-            if done && let Some(at) = at {
-                model.show(&target, Some(at..at), cx);
-            }
-            done
-        });
-        if done {
-            self.show_pdf(cx);
+        let (id, kept) = (popup.id, matches!(proposal.source, Source::Restore(_)));
+        let inserts = matches!(&popup.body, Body::Form(form) if form.task.inserts());
+        if !self.model.update(cx, |model, cx| model.apply_at(edits, &title, inserts, cx)) {
+            return;
         }
-        cx.notify();
+        if kept {
+            self.go_back(cx);
+        } else {
+            self.finish_popup(id, cx);
+        }
     }
 
     // ---- 問題 ----
 
-    pub(super) fn fixes_for(&self, problem: &Diagnostic, cx: &gpui::App) -> Vec<Fix> {
-        self.model.read(cx).fixes(problem)
-    }
-
-    pub(super) fn render_problem(&self, problem: &Diagnostic, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_problem(
+        &self,
+        popup: &Popup,
+        problem: &Diagnostic,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = self.theme;
         let color = if problem.severity == Severity::Error { theme.danger } else { theme.warning };
         let place = match (&problem.file, problem.line) {
@@ -227,49 +263,45 @@ impl Root {
                 format!("テンプレート「{}」（{key}）", name.unwrap_or_default())
             }
         };
-        let fixes = self.fixes_for(problem, cx);
+        let fixes = self.model.read(cx).fixes(problem);
         let detail = (problem.detail != problem.message).then(|| problem.detail.clone());
         let facts = [("場所", place), ("見つけた方法", origin), ("規則", problem.rule.clone())];
-        self.panel("問題", cx).child(
-            div()
-                .id("problem-detail")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(14.))
-                .child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .pb(px(6.))
+            .child(
+                div()
+                    .px(px(12.))
+                    .flex()
+                    .gap(px(12.))
+                    .child(icon(glyph::WARNING, 14.).mt(px(4.)).text_color(color))
+                    .child(div().flex_1().min_w_0().child(source(problem.message.clone()))),
+            )
+            .children(detail.filter(|text| !text.is_empty()).map(|text| {
+                let raw = matches!(problem.origin, Origin::Compile { .. });
+                div().px(px(12.)).when(raw, |d| d.font_family(FONT)).child(source(text))
+            }))
+            .when(!fixes.is_empty(), |d| d.child(self.fix_list(popup, fixes, cx)))
+            .child(div().px(px(12.)).flex().flex_col().gap(px(4.)).text_color(theme.sub).children(
+                facts.into_iter().map(|(name, value)| {
                     div()
-                        .px(px(12.))
                         .flex()
                         .gap(px(12.))
-                        .child(icon(glyph::WARNING, 14.).mt(px(4.)).text_color(color))
-                        .child(div().flex_1().min_w_0().child(source(problem.message.clone()))),
-                )
-                .children(detail.filter(|text| !text.is_empty()).map(|text| {
-                    let raw = matches!(problem.origin, Origin::Compile { .. });
-                    div().px(px(12.)).when(raw, |d| d.font_family(FONT)).child(source(text))
-                }))
-                .when(!fixes.is_empty(), |d| d.child(self.fix_list(fixes, cx)))
-                .child(
-                    div().px(px(12.)).flex().flex_col().gap(px(4.)).text_color(theme.sub).children(
-                        facts.into_iter().map(|(name, value)| {
-                            div()
-                                .flex()
-                                .gap(px(12.))
-                                .child(div().flex_none().w(px(96.)).child(name))
-                                .child(div().flex_1().min_w_0().child(value))
-                        }),
-                    ),
-                ),
-        )
+                        .child(div().flex_none().w(px(96.)).child(name))
+                        .child(div().flex_1().min_w_0().child(value))
+                }),
+            ))
     }
 
-    fn fix_list(&self, fixes: Vec<Fix>, cx: &mut Context<Self>) -> Div {
+    fn fix_list(&self, popup: &Popup, fixes: Vec<Fix>, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
-        div().flex().flex_col().child(div().px(px(12.)).child("直し方")).children(
-            fixes.into_iter().enumerate().map(|(number, fix)| {
+        div()
+            .flex()
+            .flex_col()
+            .child(div().px(px(12.)).child("直し方"))
+            .children(fixes.into_iter().enumerate().map(|(number, fix)| {
                 if fix.edits.is_empty() {
                     return div()
                         .px(px(12.))
@@ -279,58 +311,59 @@ impl Root {
                         .into_any_element();
                 }
                 row(("fix", number), fix.label.clone(), fix.risk.clone(), &theme)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(Self::act(popup, cx, move |this, _, cx| {
+                        this.propose(Source::Fix(fix.label.clone()), cx);
+                        // 決まりで安全とされた直し方は、確認を挟まない。
                         if fix.safe {
-                            // 決まりで安全とされた直し方は、確認を挟まない。
-                            let (edits, label) = (fix.edits.clone(), fix.label.clone());
-                            this.model.update(cx, |model, cx| model.apply(edits, &label, cx));
-                            this.show_pdf(cx);
-                            cx.notify();
-                        } else {
-                            this.propose(Proposal::from_fix(&fix), false, cx);
+                            this.accept(cx);
                         }
                     }))
                     .into_any_element()
-            }),
-        )
+            }))
+            .children(
+                popup
+                    .message
+                    .clone()
+                    .map(|message| div().px(px(12.)).text_color(theme.danger).child(message)),
+            )
     }
 
     /// 表の幅を収める直し方。
-    pub(super) fn render_width(
-        &self,
-        file: &str,
-        environment: usize,
-        revision: u64,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn width_fixes(&self, popup: &Popup, cx: &gpui::App) -> Vec<Fix> {
         let model = self.model.read(cx);
-        let document = model.project.as_ref().and_then(|project| project.document(file));
-        // 本文が変わっていれば、番号が別の表を指すおそれがある。
-        if document.is_none_or(|document| document.revision() != revision) {
-            let message = "ソースが変わりました。もう一度開いてください";
-            return self.panel("表の幅を収める", cx).child(div().px(px(12.)).child(message));
-        }
-        let fixes = model
+        let Some((file, span)) = self.target_of(popup, cx) else { return Vec::new() };
+        let index = model.project.as_ref().and_then(|project| project.index(&file));
+        let number = index.and_then(|i| i.environments.iter().position(|e| e.span == span));
+        let Some(number) = number else { return Vec::new() };
+        model
             .with_rules(|rules| {
-                let mut fixes = rules.table_fixes(file, environment);
+                let mut fixes = rules.table_fixes(&file, number);
                 fixes.retain(|fix| rules.allows(&fix.edits).is_ok());
                 fixes
             })
-            .unwrap_or_default();
-        self.panel("表の幅を収める", cx).child(self.fix_list(fixes, cx))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn render_width(&self, popup: &Popup, cx: &mut Context<Self>) -> Div {
+        self.fix_list(popup, self.width_fixes(popup, cx), cx)
     }
 
     // ---- 検索 ----
 
     pub fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = gpui::Focusable::focus_handle(self.query.read(cx), cx);
-        self.go_to(Side::Search, cx);
-        window.focus(&focus, cx);
+        self.open_popup(Body::Search, None, cx);
+        if let Some(focus) = self.refocus.take() {
+            window.focus(&focus, cx);
+        }
     }
 
     pub fn set_kind(&mut self, kind: usize, cx: &mut Context<Self>) {
         self.kind = kind;
-        self.limit = super::PAGE;
+        for popup in &mut self.popups {
+            if matches!(popup.body, Body::Search) {
+                popup.limit = PAGE;
+            }
+        }
         cx.notify();
     }
 
@@ -491,13 +524,13 @@ impl Root {
         hits
     }
 
-    pub(super) fn render_search(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_search(&self, popup: &Popup, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let hits = self.hits(cx);
-        let more = hits.len() > self.limit;
+        let more = hits.len() > popup.limit;
         let rows: Vec<_> = hits
             .into_iter()
-            .take(self.limit)
+            .take(popup.limit)
             .enumerate()
             .map(|(number, hit)| {
                 row(("hit", number), hit.label, hit.detail, &theme).on_click(cx.listener(
@@ -511,7 +544,10 @@ impl Root {
                 ))
             })
             .collect();
-        self.panel("検索", cx)
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
             .child(div().px(px(12.)).flex().child(input_box(&self.query, &theme, cx)))
             .child(div().px(px(12.)).flex().child(segments(&theme).flex_wrap().children(
                 KINDS.into_iter().enumerate().map(|(number, name)| {
@@ -521,45 +557,23 @@ impl Root {
             )))
             .child(
                 div()
-                    .id("hits")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .children(rows)
-                    .when(more, |d| d.child(self.more(cx))),
+                    .when(more, |d| d.child(self.more(popup, cx))),
             )
-    }
-
-    /// 長い一覧の続き。
-    pub(super) fn more(&self, cx: &mut Context<Self>) -> Div {
-        div().p(px(12.)).child(link("more", "さらに表示", &self.theme).on_click(cx.listener(
-            |this, _, _, cx| {
-                this.limit += super::PAGE;
-                cx.notify();
-            },
-        )))
     }
 
     // ---- 記録 ----
 
-    pub(super) fn render_log(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_log(&self, popup: &Popup, cx: &mut Context<Self>) -> Div {
         let log = &self.model.read(cx).log;
         // 大きな記録は、終わりのほうに結果がある。
         let lines: Vec<&str> = log.lines().collect();
-        let skipped = lines.len().saturating_sub(self.limit * 20);
+        let skipped = lines.len().saturating_sub(popup.limit * 2);
         let text = lines[skipped..].join("\n");
-        self.panel("TeX の記録", cx).when(skipped > 0, |d| d.child(self.more(cx))).child(
-            div()
-                .id("log")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(px(12.))
-                .font_family(FONT)
-                .text_size(px(12.))
-                .child(source(text)),
+        div().when(skipped > 0, |d| d.child(self.more(popup, cx))).child(
+            div().px(px(12.)).pb(px(8.)).font_family(FONT).text_size(px(12.)).child(source(text)),
         )
     }
 }

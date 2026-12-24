@@ -112,7 +112,6 @@ impl Model {
     pub fn say(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.notice = Some(message.into());
         self.can_revert = false;
-        self.can_revert = false;
         cx.notify();
     }
 
@@ -246,6 +245,42 @@ impl Model {
     }
 
     // ---- 確認した変更 ----
+
+    /// 確認の済んだ変更を加え、その場所を見せる。`inserts` なら、入れたものの後ろへカーソルを移す。
+    pub fn apply_at(
+        &mut self,
+        edits: BTreeMap<String, Vec<Edit>>,
+        label: &str,
+        inserts: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let first = |edits: &Vec<Edit>| edits.iter().map(|edit| edit.range.start).min();
+        let place = match edits.get(&self.current).and_then(first) {
+            Some(at) => Some((self.current.clone(), at)),
+            None => edits.iter().find_map(|(path, edits)| Some((path.clone(), first(edits)?))),
+        };
+        let (current, cursor) = (self.current.clone(), self.cursor);
+        let document = self.project.as_mut().and_then(|p| p.document_mut(&current));
+        let pin = document.map(|document| document.pin(cursor..cursor));
+        let done = self.apply(edits, label, cx);
+        let document = self.project.as_mut().and_then(|p| p.document_mut(&current));
+        let moved = document.zip(pin).and_then(|(document, pin)| {
+            let moved = document.pinned(pin);
+            document.unpin(pin);
+            moved
+        });
+        if done && inserts {
+            self.show(&current, moved, cx);
+        } else if done && let Some((path, at)) = place {
+            self.show(&path, Some(at..at), cx);
+        }
+        done
+    }
+
+    /// 本文が変わってから、まだ調べ直していないか。
+    pub fn is_unchecked(&self) -> bool {
+        self.unchecked
+    }
 
     /// 確認の済んだ変更を加え、前の内容を記録する。
     pub fn apply(

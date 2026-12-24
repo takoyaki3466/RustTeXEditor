@@ -8,6 +8,7 @@ pub mod engine;
 pub mod figure;
 pub mod fixes;
 pub mod index;
+pub mod insert;
 pub mod lexer;
 pub mod outline;
 pub mod project;
