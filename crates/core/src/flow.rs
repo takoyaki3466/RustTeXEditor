@@ -971,6 +971,9 @@ pub fn read(source: &str) -> Result<Found, &'static str> {
         }
     }
     let count = flow.steps.len();
+    if count == 0 {
+        return Err(CHANGED);
+    }
     for (from, found) in targets {
         if from >= count || found.iter().any(|(to, ..)| *to >= count) {
             return Err(CHANGED);

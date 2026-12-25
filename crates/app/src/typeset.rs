@@ -94,6 +94,7 @@ impl Model {
     /// 本文の大きさを測る。ほかのものを組んでいて、待つ必要があれば偽を返す。
     pub(crate) fn measure(&mut self, cx: &mut Context<Self>) -> bool {
         if self.area().is_some() {
+            self.give_up(cx);
             return true;
         }
         match self.sample("\\mbox{}", &[]) {
@@ -159,6 +160,13 @@ impl Model {
         });
         self.typesetting.running = Some((cancel, task));
         true
+    }
+
+    /// 待っていたものが要らなくなったので、止めていた更新を進める。
+    pub(crate) fn give_up(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.typesetting.wanted) && self.typesetting.running.is_none() {
+            self.resume(cx);
+        }
     }
 
     fn keep(&mut self, sample: Sample, picture: Option<Picture>) {

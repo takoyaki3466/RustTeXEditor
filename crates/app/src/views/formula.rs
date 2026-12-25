@@ -358,11 +358,15 @@ impl Board {
         let packages: Vec<_> = formula.packages().into_iter().collect();
         let sample = self.model.read(cx).sample(&formula.sample(), &packages);
         self.hidden = sample.is_none();
-        let Some(sample) = sample else { return cx.notify() };
+        let Some(sample) = sample else {
+            self.model.update(cx, |model, cx| model.give_up(cx));
+            return cx.notify();
+        };
         self.wanted = Some(sample.clone());
         self.slow = false;
         self.look(cx);
         if self.wanted.is_none() {
+            self.model.update(cx, |model, cx| model.give_up(cx));
             return;
         }
         let started = self.model.update(cx, |model, cx| model.typeset(sample, cx));

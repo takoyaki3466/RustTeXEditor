@@ -76,7 +76,7 @@ pub struct Chart {
     model: Entity<Model>,
     /// 開いたときのソース。新しく入れるときは空。
     base: String,
-    first: Flow,
+    first: (Flow, Style),
     flow: Flow,
     style: Style,
     /// 2つの図に分ける。
@@ -128,7 +128,7 @@ impl Chart {
         let mut chart = Self {
             model,
             base,
-            first: flow.clone(),
+            first: (flow.clone(), style),
             flow,
             style,
             split: false,
@@ -173,7 +173,10 @@ impl Chart {
     }
 
     pub(super) fn is_filled(&self, cx: &App) -> bool {
-        self.flow != self.first || self.split || !self.caption.read(cx).text().is_empty()
+        self.flow != self.first.0
+            || self.style != self.first.1
+            || self.split
+            || !self.caption.read(cx).text().is_empty()
     }
 
     /// 手順に合わせて、入力欄を足し引きする。

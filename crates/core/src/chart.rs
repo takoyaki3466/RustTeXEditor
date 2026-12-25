@@ -137,7 +137,8 @@ pub fn load(context: &Context<'_>, edits: &mut BTreeMap<String, Vec<Edit>>) -> R
         }
         lines.push("\\usepackage{tikz}".to_owned());
     }
-    let loaded: Vec<&str> = texts
+    let used: Vec<String> = texts.iter().map(|text| uncommented(text)).collect();
+    let loaded: Vec<&str> = used
         .iter()
         .flat_map(|text| text.split("\\usetikzlibrary{").skip(1))
         .filter_map(|rest| rest.split_once('}'))
@@ -171,6 +172,22 @@ pub fn load(context: &Context<'_>, edits: &mut BTreeMap<String, Vec<Edit>>) -> R
         edits.entry(path).or_default().extend(new);
     }
     Ok(())
+}
+
+/// `%` から行の終わりまでを除いたもの。
+fn uncommented(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    for line in text.lines() {
+        let mut escaped = false;
+        let end = line.find(|c| {
+            let comment = c == '%' && !escaped;
+            escaped = c == '\\' && !escaped;
+            comment
+        });
+        kept.push_str(&line[..end.unwrap_or(line.len())]);
+        kept.push('\n');
+    }
+    kept
 }
 
 /// 文書クラスか graphicx に、dvipdfmx の指定があるか。
@@ -405,7 +422,14 @@ pub fn fixes(context: &Context<'_>, found: &Diagnostic) -> Vec<Fix> {
     };
     let text = document.text();
     let near = |p: &Picture| p.whole.start <= span.start && span.start <= p.whole.end;
-    let Some(picture) = pictures(text, &index).into_iter().find(near) else { return Vec::new() };
+    // 1つの図に絵がいくつかあれば、いちばん高いもの。
+    let height = |p: &Picture| {
+        let read = p.own.as_ref().and_then(|own| flow::read(&text[own.clone()]).ok());
+        read.map_or(0., |read| flow::layout(&read.flow, read.style).size().1)
+    };
+    let mut near: Vec<Picture> = pictures(text, &index).into_iter().filter(near).collect();
+    near.sort_by(|a, b| height(b).total_cmp(&height(a)));
+    let Some(picture) = near.into_iter().next() else { return Vec::new() };
     let area = context.area.unwrap_or_else(|| guess(project));
     let mut room = limit(area, &picture.caption);
     let over = over(&found.detail);
@@ -470,6 +494,45 @@ mod tests {
             flow.steps[at].text = format!("手順{at}");
         }
         flow
+    }
+
+    #[test]
+    fn コメントの中の読み込みは数えない() {
+        assert_eq!(uncommented("a % b\n50\\% c % d\n\\\\% e"), "a \n50\\% c \n\\\\\n");
+        let text = "\\documentclass{ltjsarticle}\n\\usepackage{tikz}\n% \\usetikzlibrary{positioning, shapes.geometric, arrows.meta}\n\\begin{document}\n\\end{document}\n";
+        let mut edits = BTreeMap::new();
+        with(text, "lualatex", |context| load(context, &mut edits)).unwrap();
+        assert!(edits["main.tex"][0].text.contains("\\usetikzlibrary{positioning"));
+    }
+
+    #[test]
+    fn 一つの図に絵が二つあれば_高いほうを直す() {
+        let (low, high) = (tall(2), tall(20));
+        let style = Style::default();
+        let text = format!(
+            "\\documentclass{{ltjsarticle}}\n\\begin{{document}}\n\\begin{{figure}}\n{}\n{}\n\\end{{figure}}\n\\end{{document}}\n",
+            flow::write(&low, style, "", "\n"),
+            flow::write(&high, style, "", "\n"),
+        );
+        let second = text.rfind("% RustTexEditor").unwrap();
+        with(&text, "lualatex", |context| {
+            let found = check(context.project, None);
+            assert_eq!(found.len(), 1);
+            let fixes = fixes(context, &found[0]);
+            assert!(!fixes.is_empty());
+            let edits = fixes.iter().flat_map(|fix| &fix.edits["main.tex"]);
+            assert!(edits.into_iter().all(|edit| edit.range.start >= second));
+        });
+    }
+
+    #[test]
+    fn 手順をすべて消した図は読まない() {
+        let written = flow::write(&tall(1), Style::default(), "", "\n");
+        let bare: Vec<&str> = written
+            .lines()
+            .filter(|l| !l.trim().starts_with("\\node[") && !l.trim().starts_with("\\draw[->]"))
+            .collect();
+        assert!(flow::read(&bare.join("\n")).is_err());
     }
 
     fn with<T>(text: &str, engine: &str, run: impl FnOnce(&Context<'_>) -> T) -> T {

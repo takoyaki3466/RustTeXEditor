@@ -620,6 +620,16 @@ async fn new(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
         assert_eq!(copied, std::fs::read(fixture().join(file)).unwrap(), "原本と違う：{file}");
     }
     assert!(driver.model(cx, |model, _| model.package.is_some()), "テンプレートが付いていない");
+}
+
+/// 画像の置き場所と、下のフォルダにある配布物。
+async fn image(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
+    let place = folder.join("置き場所");
+    std::fs::create_dir_all(&place).unwrap();
+    let home = folder.join("文書");
+    driver.model(cx, |model, cx| model.open(&home.join("main.tex"), cx));
+    until("文書が開く", 10, cx, |cx| driver.model(cx, |model, _| model.project.is_some())).await;
+    driver.key("escape", cx);
 
     // 外から加えた画像は、figures に入る。
     let picture = folder.join("外の画像.png");
@@ -628,7 +638,7 @@ async fn new(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
         root.show_form(Task::Figure, window, cx);
         root.add_file(&picture, cx);
     });
-    assert!(place.join("配布/figures/外の画像.png").is_file(), "figures に入らない");
+    assert!(home.join("figures/外の画像.png").is_file(), "figures に入らない");
     driver.key("escape", cx);
     pause(cx, 400).await;
 
@@ -639,7 +649,7 @@ async fn new(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
     pause(cx, 300).await;
     driver.drop_files(vec![dropped.clone()], 300., cx).await;
     assert_eq!(driver.screen(cx), "form");
-    assert!(place.join("配布/figures/落とした画像.png").is_file(), "落とした画像を写さない");
+    assert!(home.join("figures/落とした画像.png").is_file(), "落とした画像を写さない");
     assert!(driver.model(cx, |model, _| model.cursor) > 0, "落とした所へ移らない");
     driver.shot("35-dropped", cx).await;
     // 開いている画面の上に落としても、画面は増えない。
@@ -1638,17 +1648,24 @@ async fn complete(driver: &Driver, cx: &mut AsyncApp) {
     driver.model(cx, |model, cx| model.edit(all, false, cx));
 }
 
-const PARTS: [&str; 9] = ["main", "new", "input", "math", "flow", "live", "export", "fix", "kits"];
+const PARTS: [&str; 10] =
+    ["main", "new", "image", "input", "math", "flow", "live", "export", "fix", "kits"];
 
 fn main() {
     let part = std::env::var("TE_PART").unwrap_or_default();
     if part.is_empty() && std::env::var_os("TE_MEASURE").is_none() {
         let program = std::env::current_exe().unwrap();
         let running = PARTS.map(|part| {
-            let child = Command::new(&program).env("TE_PART", part).spawn().unwrap();
-            (part, child)
+            let mark = std::env::temp_dir().join(format!("te-ui-{}-{part}", std::process::id()));
+            let mut command = Command::new(&program);
+            let child = command.env("TE_PART", part).env("TE_DONE", &mark).spawn().unwrap();
+            (part, child, mark)
         });
-        let results = running.map(|(part, mut child)| (part, child.wait().unwrap().success()));
+        let results = running.map(|(part, mut child, mark)| {
+            // 途中で消えても終了コードが 0 のことがあるので、最後まで進んだ印も確かめる。
+            let good = child.wait().unwrap().success();
+            (part, std::fs::remove_file(mark).is_ok() && good)
+        });
         assert!(results.iter().all(|(_, good)| *good), "{results:?}");
         return;
     }
@@ -1695,6 +1712,8 @@ fn main() {
                 scenario(&driver, &folder, tex, cx).await;
             } else if part == "new" {
                 new(&driver, &folder, tex, cx).await;
+            } else if part == "image" {
+                image(&driver, &folder, tex, cx).await;
             } else if part == "input" {
                 input(&driver, &folder, cx).await;
             } else if part == "flow" {
@@ -1706,6 +1725,9 @@ fn main() {
             }
             println!("通し確認 {part}：成功（{:.1} 秒）", start.elapsed().as_secs_f32());
             let _ = std::fs::remove_dir_all(&folder);
+            if let Some(mark) = std::env::var_os("TE_DONE") {
+                std::fs::write(mark, "").unwrap();
+            }
             std::process::exit(0);
         })
         .detach();

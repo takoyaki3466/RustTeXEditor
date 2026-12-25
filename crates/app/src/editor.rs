@@ -569,6 +569,7 @@ impl Editor {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_list(cx);
         if !self.selection.is_empty() {
             self.copy(&Copy, window, cx);
             self.insert("", false, window, cx);
@@ -576,6 +577,8 @@ impl Editor {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        // 候補は貼り付ける前の文字のものなので、使えなくなる。
+        self.close_list(cx);
         let Some(item) = cx.read_from_clipboard() else { return };
         let mut images = Vec::new();
         for entry in item.entries() {
@@ -604,6 +607,7 @@ impl Editor {
     }
 
     fn history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_list(cx);
         if let Some(at) = self.model.update(cx, |model, cx| model.undo(redo, cx)) {
             self.goal = None;
             self.go(at, false, window, cx);
