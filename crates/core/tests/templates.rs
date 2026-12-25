@@ -52,8 +52,13 @@ fn protected_regions_are_found_in_real_documents() {
             .collect();
         let original = |path: &str| originals.get(path).cloned();
         let context = |project: &Project| {
-            let context =
-                Context { project, profile: &profile, facts: &facts, original: &original };
+            let context = Context {
+                project,
+                profile: &profile,
+                facts: &facts,
+                original: &original,
+                area: None,
+            };
             let found = context.check_protected();
             let fix = found.first().map(|found| context.fixes(found).remove(0));
             (found.len(), fix)

@@ -31,6 +31,8 @@ pub struct Context<'a> {
     pub facts: &'a Facts,
     /// テンプレートの原本。
     pub original: &'a dyn Fn(&str) -> Option<String>,
+    /// 組んで測った、本文の大きさ。
+    pub area: Option<crate::chart::Area>,
 }
 
 /// `from` を含む行から `to` を含む行まで。
@@ -166,6 +168,9 @@ impl Context<'_> {
             return table_near(&index, document, line)
                 .map(|environment| self.table_fixes(file, environment))
                 .unwrap_or_default();
+        }
+        if found.rule == crate::chart::RULE {
+            return crate::chart::fixes(self, found);
         }
         if let Some(rule) = self.profile.active(self.facts).find(|rule| {
             rule.id == found.rule && found.origin == Origin::Template(rule.package.clone())
@@ -650,8 +655,13 @@ mod tests {
         project.set_syntax(profile.syntax(&facts));
         let original = original.map(str::to_owned);
         let read = move |_: &str| original.clone();
-        let context =
-            Context { project: &project, profile: &profile, facts: &facts, original: &read };
+        let context = Context {
+            project: &project,
+            profile: &profile,
+            facts: &facts,
+            original: &read,
+            area: None,
+        };
         let mut found = diagnostics::check(&project, &profile, &facts);
         found.extend(context.check_protected());
         run(&context, found)

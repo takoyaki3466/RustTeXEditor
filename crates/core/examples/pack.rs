@@ -38,8 +38,13 @@ fn main() {
         let bytes = std::fs::read(package.original().join(path)).ok()?;
         project.document(path)?.encoding().decode(&bytes)
     };
-    let context =
-        Context { project: &project, profile: &profile, facts: &facts, original: &original };
+    let context = Context {
+        project: &project,
+        profile: &profile,
+        facts: &facts,
+        original: &original,
+        area: None,
+    };
     let mut found = diagnostics::check(&project, &profile, &facts);
     found.extend(context.check_protected());
     let mut recipe = recipe;
@@ -52,7 +57,7 @@ fn main() {
         quick: false,
     };
     let outcome = engine::run(&job, &Arc::default()).expect("動かせない");
-    found.extend(diagnostics::from_log(&project, &texlog::parse(&outcome.log), 1));
+    found.extend(diagnostics::from_log(&project, &texlog::parse(&outcome.log), 1, None));
     for d in &found {
         let place = d.file.as_deref().unwrap_or("-");
         println!("  {:?} {place}:{} {}", d.severity, d.line.map_or(0, |l| l + 1), d.message);

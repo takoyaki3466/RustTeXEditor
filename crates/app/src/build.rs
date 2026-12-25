@@ -390,6 +390,9 @@ impl Model {
         } else if unsettled && self.live.settled < SETTLE {
             self.live.settled += 1;
             self.wait(QUIET, true, cx);
+        } else if self.compiled.iter().any(|found| found.rule == te_core::chart::RULE) {
+            // 直し方を正しく出すために、本文の高さを測っておく。
+            self.measure(cx);
         }
     }
 
@@ -405,7 +408,8 @@ impl Model {
         let Finished { outcome, pdf, made, folder } = finished;
         let unsettled = outcome.unsettled && goal == Goal::Live && outcome.success();
         if let Some(project) = &self.project {
-            self.compiled = diagnostics::from_log(project, &texlog::parse(&outcome.log), self.run);
+            let messages = texlog::parse(&outcome.log);
+            self.compiled = diagnostics::from_log(project, &messages, self.run, self.area());
             if unsettled {
                 // 組み直せば消えるものを、いったん出さない。
                 self.compiled.retain(|found| !is_reference(found));

@@ -241,6 +241,7 @@ impl Model {
             profile: &self.profile,
             facts: &self.facts,
             original: &original,
+            area: self.area(),
         }))
     }
 
@@ -626,6 +627,8 @@ impl Model {
         self.facts = diagnostics::facts(project, engine.or(first).as_deref());
         project.set_syntax(self.profile.syntax(&self.facts));
         self.found = diagnostics::check(project, &self.profile, &self.facts);
+        let area = self.area();
+        self.found.extend(self.project.iter().flat_map(|p| te_core::chart::check(p, area)));
         let kept = self.with_rules(|rules| rules.check_protected()).unwrap_or_default();
         self.found.extend(kept);
     }
@@ -638,7 +641,7 @@ impl Model {
             self.found
                 .iter()
                 .filter(|found| {
-                    !matches!(found.rule.as_str(), "overfull-table" | "long-table")
+                    !matches!(found.rule.as_str(), "overfull-table" | "long-table" | "tall-figure")
                         || !(measured || self.is_measured(found))
                 })
                 .chain(self.compiled.iter().filter(|d| {

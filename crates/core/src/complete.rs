@@ -774,7 +774,8 @@ mod tests {
         ]);
         let project = Project::open(&folder.0.join("main.tex")).unwrap();
         let facts = facts(&project, None);
-        let rules = Context { project: &project, profile, facts: &facts, original: &|_| None };
+        let rules =
+            Context { project: &project, profile, facts: &facts, original: &|_| None, area: None };
         let numbers = numbers("\\newlabel{fig:a}{{3}{1}}\n\\newlabel{eq:b}{{\\relax }{1}}\n");
         let found = complete(&rules, "main.tex", at, forced, &Usage::of(&project), &numbers)?;
         Some((found, text))

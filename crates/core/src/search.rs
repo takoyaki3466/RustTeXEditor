@@ -312,7 +312,8 @@ mod tests {
         to: &str,
         scope: Scope,
     ) -> Plan {
-        let rules = Context { project, profile, facts: &Facts::default(), original: &|_| None };
+        let rules =
+            Context { project, profile, facts: &Facts::default(), original: &|_| None, area: None };
         replace(&rules, pattern, to, &scope).unwrap()
     }
 

@@ -1,6 +1,7 @@
 //! 画面を持たない処理。解析・編集・テンプレート・コンパイルを、画面から切り離して持つ。
 
 pub mod bibliography;
+pub mod chart;
 pub mod code;
 pub mod compare;
 pub mod complete;
@@ -12,6 +13,7 @@ pub mod engine;
 pub mod explain;
 pub mod figure;
 pub mod fixes;
+pub mod flow;
 pub mod formula;
 pub mod index;
 pub mod insert;

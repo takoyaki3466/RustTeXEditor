@@ -7,6 +7,8 @@ pub enum Topic {
     Error,
     /// 右にはみ出した幅（pt）は `Message::points`。
     Overfull,
+    /// ページの下にはみ出した。長さは `Message::points`。
+    Tall,
     UndefinedReference,
     UndefinedCitation,
     DuplicateLabel,
@@ -77,6 +79,14 @@ pub fn parse(log: &str) -> Vec<Message> {
                     text.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
                 };
                 Some((digits(from)?, digits(to)?))
+            });
+        } else if line.starts_with("Overfull \\vbox") {
+            message.topic = Topic::Tall;
+            message.text = line.to_owned();
+            message.points = between(line, "(", "pt").and_then(|n| n.parse().ok()).unwrap_or(0.);
+            message.lines = line.rsplit_once("at line ").and_then(|(_, number)| {
+                let number = number.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
+                Some((number, number))
             });
         } else if line.starts_with("Missing character:") {
             message.topic = Topic::MissingCharacter;

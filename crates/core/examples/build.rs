@@ -45,5 +45,5 @@ fn main() {
         }
     }
     println!("{:?} PDF {:?}", outcome.time, outcome.pdf);
-    show(&diagnostics::from_log(&project, &texlog::parse(&outcome.log), 1));
+    show(&diagnostics::from_log(&project, &texlog::parse(&outcome.log), 1, None));
 }

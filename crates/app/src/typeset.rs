@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{AppContext, Context, RenderImage, Task};
+use te_core::chart::{self, Area};
 use te_core::engine::{self, Job, Toolchain};
 use te_core::live;
 use te_core::symbols::is_loaded;
@@ -41,6 +42,8 @@ pub(crate) struct Typesetting {
     running: Option<(Arc<AtomicBool>, Task<()>)>,
     /// 自動の更新が止まるのを待っている。その間は、更新を始めさせない。
     wanted: bool,
+    /// 測った本文の大きさと、そのときのプリアンブル。
+    area: Option<(String, Area)>,
 }
 
 impl Typesetting {
@@ -64,6 +67,8 @@ impl Model {
             text += &format!("\\usepackage{{{package}}}\n");
         }
         text += "\\begin{document}\n\\pagestyle{empty}\\thispagestyle{empty}\n";
+        text += chart::MEASURE;
+        text += "%\n";
         text += formula;
         text += "\n\\end{document}\n";
         let document = te_core::document::Document::new(
@@ -72,6 +77,30 @@ impl Model {
             root.verbatim().clone(),
         );
         Some(Sample { encoded: document.to_bytes().ok()?, text })
+    }
+
+    fn head(&self) -> Option<&str> {
+        let project = self.project.as_ref()?;
+        let root = project.document(project.root()?)?;
+        root.text().split_once("\\begin{document}").map(|(head, _)| head)
+    }
+
+    /// いまのプリアンブルで測った、本文の大きさ。
+    pub(crate) fn area(&self) -> Option<Area> {
+        let (head, area) = self.typesetting.area.as_ref()?;
+        (self.head() == Some(head)).then_some(*area)
+    }
+
+    /// 本文の大きさを測る。ほかのものを組んでいて、待つ必要があれば偽を返す。
+    pub(crate) fn measure(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.area().is_some() {
+            return true;
+        }
+        match self.sample("\\mbox{}", &[]) {
+            // 前に試して測れなかった。
+            Some(sample) if self.picture(&sample).is_none() => self.typeset(sample, cx),
+            _ => true,
+        }
     }
 
     /// 前に組んだ絵。組めなかったものは `Some(None)`。
@@ -104,21 +133,26 @@ impl Model {
         texts.insert(name.clone(), sample.encoded.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         let (stop, tex) = (cancel.clone(), self.settings.tex.clone());
+        let head = self.head().map(str::to_owned);
         let work = cx.background_spawn(async move {
             let folder = live::copy(&job.folder, &job.root, &texts).ok()?;
             let tools = Toolchain::detect(tex.as_deref());
             let job = Job { folder, root: name, tools, quick: true, ..job };
             let made = engine::run(&job, &stop).ok()?;
-            if made.log.lines().any(|line| line.starts_with("! ")) {
-                return None;
-            }
-            draw(&std::fs::read(made.pdf?).ok()?)
+            let failed = made.log.lines().any(|line| line.starts_with("! "));
+            let pdf = made.pdf.filter(|_| !failed);
+            let picture = pdf.and_then(|path| draw(&std::fs::read(path).ok()?));
+            Some((picture, chart::measured(&made.log)))
         });
         let task = cx.spawn(async move |this, cx| {
-            let picture = work.await;
+            let (picture, area) = work.await.unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 this.typesetting.running = None;
                 this.keep(sample, picture);
+                if let Some((head, area)) = head.zip(area) {
+                    this.typesetting.area = Some((head, area));
+                    this.check();
+                }
                 this.resume(cx);
                 cx.notify();
             });

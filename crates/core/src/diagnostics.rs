@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::chart;
 use crate::explain::explain;
 use crate::index::{Environment, Index, Problem, Span, is_code, is_tabular};
 use crate::lexer::Kind;
@@ -704,9 +705,14 @@ pub fn content_of(index: &Index, environment: &Environment) -> Option<Span> {
 }
 
 /// コンパイルのメッセージを、文書の位置に結び付ける。
-pub fn from_log(project: &Project, messages: &[Message], run: u64) -> Vec<Diagnostic> {
+pub fn from_log(
+    project: &Project,
+    messages: &[Message],
+    run: u64,
+    area: Option<chart::Area>,
+) -> Vec<Diagnostic> {
     let base = project.root().and_then(|r| r.rsplit_once('/')).map_or("", |(folder, _)| folder);
-    let mut found = Vec::new();
+    let mut found: Vec<Diagnostic> = Vec::new();
     for message in messages {
         // 元のエラーだけを出す。続きは詳細に入れる。
         if message.follows.is_some() {
@@ -752,6 +758,15 @@ pub fn from_log(project: &Project, messages: &[Message], run: u64) -> Vec<Diagno
                     None => ("overfull", format!("行が{width}")),
                 }
             }
+            // 数ポイントの縦のずれは、見てもわからない。
+            Topic::Tall if message.points < 5. => continue,
+            Topic::Tall => (
+                chart::RULE,
+                format!(
+                    "ページの下に {} はみ出しています",
+                    chart::excess(message.points * 0.351_46)
+                ),
+            ),
             Topic::UndefinedReference => {
                 ("tex-reference", format!("ラベル「{}」がありません", quoted()))
             }
@@ -768,7 +783,11 @@ pub fn from_log(project: &Project, messages: &[Message], run: u64) -> Vec<Diagno
                 let place = file.as_deref().zip(message.lines);
                 match place.and_then(|(file, (line, _))| too_tall(project, file, line)) {
                     Some(rule) => rule,
-                    None => ("tex-warning", "図が、1ページに入りません".to_owned()),
+                    None => {
+                        let over = chart::over(&message.text).unwrap_or(0.);
+                        let text = format!("図が下に {} はみ出しています", chart::excess(over));
+                        (chart::RULE, text)
+                    }
                 }
             }
             // それぞれの場所で、もう伝えている。
@@ -801,11 +820,28 @@ pub fn from_log(project: &Project, messages: &[Message], run: u64) -> Vec<Diagno
                 None => range,
             }
         });
+        // 縦のはみ出しは、図の環境を指す。
+        let tall = (rule == chart::RULE)
+            .then(|| match file.as_deref().zip(message.lines) {
+                Some((file, (line, _))) => {
+                    chart::tall_at(project, file, line).map(|span| (file.to_owned(), span, true))
+                }
+                None => chart::only_tall(project, area).map(|(file, span)| (file, span, false)),
+            })
+            .flatten();
+        let certain = tall.as_ref().is_none_or(|(_, _, certain)| *certain);
+        let (file, span, line) = match tall {
+            Some((file, span, _)) => {
+                let line = project.document(&file).map(|document| document.line_of(span.start));
+                (Some(file), Some(span), line)
+            }
+            None => (file, span, line),
+        };
         let next = Diagnostic {
             rule: rule.to_owned(),
             severity,
             origin: Origin::Compile(run),
-            certain: true,
+            certain,
             message: text,
             detail,
             file,
@@ -1017,7 +1053,7 @@ mod tests {
         )]);
         let project = Project::open(&folder.0).unwrap();
         let log = "(./main.tex\nOverfull \\hbox (28.45pt too wide) in alignment at lines 3--5\n\nOverfull \\hbox (28.45pt too wide) in paragraph at lines 7--8\n\nOverfull \\hbox (28.45pt too wide) in paragraph at lines 3--6\n\nOverfull \\hbox (0.2pt too wide) in paragraph at lines 7--8\n";
-        let found = from_log(&project, &texlog::parse(log), 1);
+        let found = from_log(&project, &texlog::parse(log), 1, None);
         let messages: Vec<_> = found.iter().map(|d| d.message.as_str()).collect();
         assert_eq!(
             messages,
@@ -1036,7 +1072,7 @@ mod tests {
         let project = Project::open(&folder.0).unwrap();
         let log =
             "(./main.tex\nLaTeX Warning: Reference `tab:x' on page 1 undefined on input line 2.\n";
-        let found = from_log(&project, &texlog::parse(log), 1);
+        let found = from_log(&project, &texlog::parse(log), 1, None);
         assert_eq!(&text[found[0].span.clone().unwrap()], "tab:x");
     }
 
@@ -1044,7 +1080,7 @@ mod tests {
     fn unknown_position_stays_unknown() {
         let folder = Folder::new(&[("main.tex", b"\\documentclass{article}\n")]);
         let project = Project::open(&folder.0).unwrap();
-        let found = from_log(&project, &texlog::parse("./main.tex:99: Oops\n! Bad\n"), 1);
+        let found = from_log(&project, &texlog::parse("./main.tex:99: Oops\n! Bad\n"), 1, None);
         assert!(found.iter().all(|d| d.line.is_none() && d.span.is_none()));
         assert_eq!(found.len(), 2);
     }
