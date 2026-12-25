@@ -29,6 +29,8 @@ pub struct Settings {
     pub programs: BTreeSet<String>,
     /// 入力する句読点を、文書の形に置き換える。
     pub convert_typed: bool,
+    /// 入力の候補を自動で出す。
+    pub complete: bool,
     pub window: Option<(f32, f32, f32, f32)>,
     /// 最後に開いた文書と、その中のファイル・位置。
     pub last: Option<Last>,
@@ -55,6 +57,7 @@ impl Default for Settings {
             live: true,
             programs: BTreeSet::new(),
             convert_typed: false,
+            complete: true,
             window: None,
             last: None,
             view: String::new(),

@@ -250,6 +250,10 @@ pub fn is_tabular(name: &str) -> bool {
     TABULAR.contains(&name)
 }
 
+pub fn is_math(name: &str) -> bool {
+    MATH.contains(&name)
+}
+
 pub fn is_code(name: &str) -> bool {
     matches!(name, "lstlisting" | "minted")
 }

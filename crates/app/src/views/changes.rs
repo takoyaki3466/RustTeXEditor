@@ -9,6 +9,7 @@ use te_core::index::is_tabular;
 use te_core::project::{AssetKind, HistoryEntry};
 use te_core::rules::Severity;
 
+use super::find::Replacing;
 use super::form::{Edits, Task, page_risk};
 use super::popup::{Body, Popup};
 use super::{PAGE, Root};
@@ -27,6 +28,8 @@ pub(super) enum Source {
     Restore(HistoryEntry),
     /// 本文に写したコードを、元のファイルから写し直す。
     Refresh,
+    /// 見つけたものを、まとめて置き換える。
+    Replace(Replacing),
 }
 
 /// 確認を待っている変更。
@@ -106,6 +109,11 @@ impl Root {
                 (format!("「{}」の前に戻す", entry.label), edits)
             }
             Source::Refresh => ("コードを写し直す".into(), self.refresh_edits(popup, cx)?),
+            Source::Replace(replacing) => {
+                let (title, kept, edits) = self.replacing(replacing, cx)?;
+                risk = kept;
+                (title, edits)
+            }
         };
         if matches!(source, Source::Body | Source::Refresh)
             && let Some(Err(message)) = model.with_rules(|rules| rules.allows(&edits))

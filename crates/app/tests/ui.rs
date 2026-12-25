@@ -1225,7 +1225,165 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// 同時に進められる部分。それぞれ別の窓と、別のフォルダで動く。
-const PARTS: [&str; 6] = ["main", "new", "live", "export", "fix", "kits"];
+/// 検索と置換、入力の候補。
+async fn input(driver: &Driver, folder: &Path, cx: &mut AsyncApp) {
+    let root = folder.join("文書/main.tex");
+    driver.model(cx, |model, cx| model.open(&root, cx));
+    until("文書が開く", 10, cx, |cx| driver.model(cx, |model, _| model.project.is_some())).await;
+    driver.key("escape", cx);
+    driver.model(cx, |model, cx| model.show("report.tex", Some(0..0), cx));
+    pause(cx, 300).await;
+    find(driver, cx).await;
+    complete(driver, cx).await;
+}
+
+async fn find(driver: &Driver, cx: &mut AsyncApp) {
+    let before = (driver.text("report.tex", cx), driver.text("main.tex", cx));
+    let state = |cx: &mut AsyncApp| driver.with(cx, |root, _, cx| root.find_state(cx));
+    driver.with(cx, |root, window, cx| root.focus_source(window, cx));
+    driver.key("ctrl-f", cx);
+    pause(cx, 100).await;
+    assert!(state(cx).0, "検索の帯が出ない");
+    let count = driver
+        .with(cx, |root, window, cx| root.fill_find(("正解率", ""), (false, false), 0, window, cx));
+    assert_eq!(count, 3);
+    pause(cx, 100).await;
+    assert_eq!(state(cx).1, Some(0));
+    driver.key("f3", cx);
+    assert_eq!(state(cx).1, Some(1));
+    driver.key("shift-f3", cx);
+    driver.key("shift-f3", cx);
+    assert_eq!(state(cx).1, Some(2), "先頭の前で、最後へ回らない");
+    driver.shot("30-find", cx).await;
+    driver.key("escape", cx);
+    pause(cx, 60).await;
+    assert!(!state(cx).0, "Esc で帯が閉じない");
+
+    // 1つだけの置換は、すぐに変わる。
+    driver.key("ctrl-r", cx);
+    pause(cx, 60).await;
+    driver.with(cx, |root, window, cx| {
+        root.fill_find(("正解率", "精度"), (false, false), 0, window, cx);
+    });
+    pause(cx, 60).await;
+    driver.with(cx, |root, _, cx| root.replace_match(cx));
+    assert_eq!(driver.text("report.tex", cx).matches("精度").count(), 1);
+    driver.model(cx, |model, cx| model.undo(false, cx));
+    assert_eq!(driver.text("report.tex", cx), before.0);
+
+    // 書き方の誤りは、帯に出す。
+    driver.with(cx, |root, window, cx| {
+        assert_eq!(root.fill_find(("(", ""), (false, true), 0, window, cx), 0);
+    });
+    pause(cx, 60).await;
+    assert!(state(cx).2.is_some(), "正規表現の誤りを出さない");
+    driver.shot("31-find-error", cx).await;
+
+    // 文書全体。確認してから変え、1回で戻る。
+    driver.with(cx, |root, window, cx| {
+        let count = root.fill_find(("(a4)paper|正解率", "<$1>"), (false, true), 2, window, cx);
+        assert_eq!(count, 4);
+        root.replace_all(cx);
+        assert_eq!(root.screen(), "changes", "{:?}", root.find_state(cx));
+    });
+    assert_eq!(driver.text("report.tex", cx), before.0, "確認の前に変わった");
+    driver.shot("32-replace-all", cx).await;
+    driver.accept(cx);
+    assert_eq!(driver.text("report.tex", cx).matches("<>").count(), 3);
+    assert!(driver.text("main.tex", cx).contains("[<a4>,lualatex"));
+    driver.model(cx, |model, cx| model.undo(false, cx));
+    assert_eq!((driver.text("report.tex", cx), driver.text("main.tex", cx)), before);
+
+    // 狭い窓でも、帯が収まる。
+    let resize = |width: f32, height: f32, cx: &mut AsyncApp| {
+        driver.with(cx, |_, window, _| window.resize(gpui::size(gpui::px(width), gpui::px(height))))
+    };
+    resize(820., 480., cx);
+    pause(cx, 300).await;
+    driver.shot("33-find-820", cx).await;
+    resize(1280., 800., cx);
+    pause(cx, 300).await;
+    driver.key("escape", cx);
+    driver.key("ctrl-shift-f", cx);
+    pause(cx, 60).await;
+    assert_eq!(driver.screen(cx), "search");
+    driver.key("escape", cx);
+    driver.model(cx, |model, cx| model.show("report.tex", Some(0..0), cx));
+    driver.with(cx, |root, window, cx| root.focus_source(window, cx));
+    pause(cx, 100).await;
+}
+
+async fn complete(driver: &Driver, cx: &mut AsyncApp) {
+    let before = driver.text("report.tex", cx);
+    let shown = |cx: &mut AsyncApp| driver.with(cx, |root, _, cx| root.candidates(cx));
+    let press = async |keys: &'static str, cx: &mut AsyncApp| {
+        for key in keys.split(' ') {
+            driver.key(key, cx);
+        }
+        pause(cx, 200).await;
+    };
+    // `before` の先頭に入れた文字。
+    let typed = |cx: &mut AsyncApp| {
+        let text = driver.text("report.tex", cx);
+        text.strip_suffix(before.as_str()).expect("後ろが変わった").to_owned()
+    };
+    press("\\", cx).await;
+    assert_eq!(shown(cx), None);
+    press("s e c", cx).await;
+    let (names, chosen) = shown(cx).expect("候補が出ない");
+    assert_eq!((&*names[0], chosen), ("section", 0));
+    driver.shot("34-complete", cx).await;
+    press("down up", cx).await;
+    // 打った直後の Enter でも、最後の文字まで見て選ぶ。
+    press("t enter", cx).await;
+    assert_eq!(typed(cx), "\\section{}");
+    press("a tab", cx).await;
+    assert_eq!(driver.model(cx, |model, _| model.cursor), "\\section{a}".len());
+    // 確定は1回で戻る。
+    press("ctrl-z ctrl-z", cx).await;
+    assert_eq!(typed(cx), "\\sect");
+    press("escape", cx).await;
+    assert_eq!(shown(cx), None);
+    press("ctrl-z", cx).await;
+    assert_eq!(typed(cx), "");
+
+    // 参照。名前の候補が続けて出て、選ぶと括弧の外へ出る。
+    press("\\ r e f tab", cx).await;
+    let (names, _) = shown(cx).expect("ラベルの候補が出ない");
+    assert!(names.contains(&"fig:sample".into()), "{names:?}");
+    driver.shot("35-complete-label", cx).await;
+    press("f i g enter", cx).await;
+    assert_eq!(typed(cx), "\\ref{fig:sample}");
+    assert_eq!(driver.model(cx, |model, _| model.cursor), "\\ref{fig:sample}".len());
+
+    // 環境。終わりも入り、全部打ってあれば Enter は改行。
+    press("enter \\ b e g i n tab", cx).await;
+    press("i t e m enter", cx).await;
+    assert_eq!(typed(cx), "\\ref{fig:sample}\n\\begin{itemize}\n  \\item \n\\end{itemize}");
+    press("\\ t o d a y enter", cx).await;
+    assert!(typed(cx).contains("\\item \\today\n"), "{}", typed(cx));
+
+    // 自動で出さない設定でも、キーでは出る。
+    driver.model(cx, |model, cx| model.change_settings(cx, |s| s.complete = false));
+    press("\\ t e x t", cx).await;
+    assert_eq!(shown(cx), None);
+    press("ctrl-space", cx).await;
+    assert!(shown(cx).is_some());
+    let resize = |width: f32, height: f32, cx: &mut AsyncApp| {
+        driver.with(cx, |_, window, _| window.resize(gpui::size(gpui::px(width), gpui::px(height))))
+    };
+    resize(820., 480., cx);
+    pause(cx, 300).await;
+    press("ctrl-space", cx).await;
+    driver.shot("36-complete-820", cx).await;
+    resize(1280., 800., cx);
+    driver.model(cx, |model, cx| model.change_settings(cx, |s| s.complete = true));
+    let text = driver.text("report.tex", cx);
+    let all = Edit::new(0..text.len(), before);
+    driver.model(cx, |model, cx| model.edit(all, false, cx));
+}
+
+const PARTS: [&str; 7] = ["main", "new", "input", "live", "export", "fix", "kits"];
 
 fn main() {
     let part = std::env::var("TE_PART").unwrap_or_default();
@@ -1282,6 +1440,8 @@ fn main() {
                 scenario(&driver, &folder, tex, cx).await;
             } else if part == "new" {
                 new(&driver, &folder, tex, cx).await;
+            } else if part == "input" {
+                input(&driver, &folder, cx).await;
             } else if tex {
                 pdf(&driver, &folder, &part, cx).await;
             }

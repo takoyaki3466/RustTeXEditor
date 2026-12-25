@@ -2,9 +2,11 @@
 
 mod changes;
 mod compare;
+pub(crate) mod complete;
 mod create;
 mod diagrams;
 mod export;
+mod find;
 mod form;
 mod grid;
 mod looks;
@@ -47,7 +49,23 @@ use crate::widgets::{button, capsule, drawing, glyph, icon, link, motion, source
 
 actions!(
     texeditor,
-    [Build, Save, Open, Find, FindInPdf, ZoomIn, ZoomOut, ZoomReset, Cancel, Export, New]
+    [
+        Build,
+        Save,
+        Open,
+        Find,
+        Replace,
+        FindNext,
+        FindPrevious,
+        FindList,
+        FindInPdf,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        Cancel,
+        Export,
+        New
+    ]
 );
 
 const NAME: &str = "RustTexEditor";
@@ -68,6 +86,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-o", Open, None),
         KeyBinding::new("ctrl-n", New, None),
         KeyBinding::new("ctrl-f", Find, None),
+        KeyBinding::new("ctrl-r", Replace, None),
+        KeyBinding::new("ctrl-h", Replace, None),
+        KeyBinding::new("f3", FindNext, None),
+        KeyBinding::new("shift-f3", FindPrevious, None),
+        KeyBinding::new("shift-enter", FindPrevious, Some(find::CONTEXT)),
+        KeyBinding::new("ctrl-shift-f", FindList, None),
         KeyBinding::new("ctrl-alt-j", FindInPdf, None),
         KeyBinding::new("ctrl-=", ZoomIn, None),
         KeyBinding::new("ctrl--", ZoomOut, None),
@@ -150,6 +174,8 @@ pub struct Root {
     export: Option<export::Dialog>,
     /// 「新しい文書」の画面。
     create: Option<create::Dialog>,
+    /// ソースの上端の、検索と置換。
+    finder: find::Finder,
     query: Entity<TextInput>,
     kind: usize,
     /// 起動したときに戻す画面。
@@ -208,6 +234,7 @@ impl Root {
                 this.pasted = None;
             }
             this.follow(window, cx);
+            this.follow_find(cx);
             cx.notify();
         });
         let events = cx.subscribe_in(&model, window, |this, model, event, window, cx| {
@@ -229,6 +256,7 @@ impl Root {
                 let undecided =
                     model.read(cx).project.as_ref().is_some_and(|p| !p.undecided.is_empty());
                 this.popups.clear();
+                this.finder.forget();
                 this.closed = None;
                 this.active = None;
                 this.pasted = None;
@@ -266,6 +294,7 @@ impl Root {
         if !name.is_empty() {
             window.set_window_title(&format!("{name} - {NAME}"));
         }
+        let finder = find::Finder::new(window, cx);
         Self {
             theme: Theme::current(&model.read(cx).settings, window.appearance()),
             model,
@@ -284,6 +313,7 @@ impl Root {
             menu: None,
             export: None,
             create: None,
+            finder,
             query,
             kind: model_kind,
             view,
@@ -717,12 +747,8 @@ impl Root {
     pub fn refresh_code(&mut self, cx: &mut Context<Self>) {
         let Some(copied) = self.copied_at(cx) else { return };
         let target = (self.model.read(cx).current.clone(), copied.body);
-        let id = self.open_popup(Body::Changes, Some(target), cx);
-        self.propose(changes::Source::Refresh, cx);
         // 変えるところがなければ、理由だけを知らせる。
-        let message = self.active_mut().and_then(|popup| popup.message.take());
-        if let Some(message) = message {
-            self.finish_popup(id, cx);
+        if let Some(message) = self.propose_alone(changes::Source::Refresh, Some(target), cx) {
             self.model.update(cx, |model, cx| model.say(message, cx));
         }
     }
@@ -918,7 +944,7 @@ impl Root {
         capsule(&theme)
             .child(
                 tool("find", "検索")
-                    .tooltip(tip("Ctrl+F", theme))
+                    .tooltip(tip("Ctrl+Shift+F", theme))
                     .on_click(cx.listener(|this, _, window, cx| this.find(window, cx))),
             )
             .children(first.map(|(label, target)| {
@@ -1218,6 +1244,7 @@ impl Render for Root {
                         .flex()
                         .flex_col()
                         .gap(px(12.))
+                        .children(self.render_find(cx))
                         .child(
                             div()
                                 .flex_1()
@@ -1263,7 +1290,13 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &Export, window, cx| this.show_export(window, cx)))
             .on_action(cx.listener(|this, _: &Open, _, cx| this.choose(false, cx)))
             .on_action(cx.listener(|this, _: &New, window, cx| this.show_create(None, window, cx)))
-            .on_action(cx.listener(|this, _: &Find, window, cx| {
+            .on_action(cx.listener(|this, _: &Find, window, cx| this.show_find(false, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &Replace, window, cx| this.show_find(true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FindNext, _, cx| this.next_match(true, cx)))
+            .on_action(cx.listener(|this, _: &FindPrevious, _, cx| this.next_match(false, cx)))
+            .on_action(cx.listener(|this, _: &FindList, window, cx| {
                 if this.model.read(cx).project.is_some() {
                     this.find(window, cx);
                 }
@@ -1295,12 +1328,14 @@ impl Render for Root {
             .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
                 this.preview.update(cx, |preview, cx| preview.zoom(None, cx));
             }))
-            .on_action(cx.listener(|this, _: &Cancel, _, cx| {
+            .on_action(cx.listener(|this, _: &Cancel, window, cx| {
                 if this.menu.take().is_some() {
                 } else if this.create.is_some() {
                     this.close_create(cx);
                 } else if this.export.is_some() {
                     this.close_export(cx);
+                } else if this.finder.open && this.popups.is_empty() {
+                    this.close_find(window, cx);
                 } else {
                     this.go_back(cx);
                 }

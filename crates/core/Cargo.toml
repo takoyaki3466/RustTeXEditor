@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 encoding_rs = "0.8"
 flate2 = "1"
+regex = "1" # GPUI がすでに使っているものと同じ版
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 similar = { version = "2", default-features = false, features = ["text"] }

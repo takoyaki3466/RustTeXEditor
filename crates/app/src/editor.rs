@@ -19,7 +19,9 @@ use te_core::rules::Severity;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::model::{Event, Model};
-use crate::theme::Theme;
+use crate::theme::{Theme, alpha};
+use crate::views::Cancel;
+use crate::views::complete::Completing;
 use crate::wrap::{cells, wrap};
 
 actions!(
@@ -57,7 +59,8 @@ actions!(
         Cut,
         Paste,
         Undo,
-        Redo
+        Redo,
+        Suggest
     ]
 );
 
@@ -108,6 +111,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-z", Undo, context),
         KeyBinding::new("ctrl-y", Redo, context),
         KeyBinding::new("ctrl-shift-z", Redo, context),
+        KeyBinding::new("ctrl-space", Suggest, context),
     ]);
 }
 
@@ -199,8 +203,8 @@ pub struct PastedImages(pub Vec<PathBuf>);
 impl EventEmitter<PastedImages> for Editor {}
 
 pub struct Editor {
-    model: Entity<Model>,
-    focus: FocusHandle,
+    pub(crate) model: Entity<Model>,
+    pub(crate) focus: FocusHandle,
     selection: Range<usize>,
     reversed: bool,
     composing: Option<Composing>,
@@ -214,6 +218,9 @@ pub struct Editor {
     line_height: Pixels,
     layout: Option<Layout>,
     selecting: bool,
+    /// 検索で見つかった場所。前から順に並ぶ。
+    marks: Vec<Range<usize>>,
+    pub(crate) completing: Completing,
     _model: [Subscription; 2],
 }
 
@@ -223,6 +230,7 @@ impl Editor {
             if let Event::Jump(span) = event {
                 let span = span.clone().unwrap_or(0..0);
                 this.composing = None;
+                this.close_list(cx);
                 this.selection = span;
                 this.reversed = false;
                 this.goal = None;
@@ -250,6 +258,8 @@ impl Editor {
             line_height: px(24.),
             layout: None,
             selecting: false,
+            marks: Vec::new(),
+            completing: Completing::default(),
             _model: [events, changes],
         }
     }
@@ -258,7 +268,15 @@ impl Editor {
         self.selection.clone()
     }
 
-    fn document<'a>(&self, cx: &'a App) -> Option<&'a Document> {
+    /// 検索で見つかった場所に、印を付ける。
+    pub fn mark(&mut self, marks: Vec<Range<usize>>, cx: &mut Context<Self>) {
+        if self.marks != marks {
+            self.marks = marks;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn document<'a>(&self, cx: &'a App) -> Option<&'a Document> {
         let model = self.model.read(cx);
         model.project.as_ref()?.document(&model.current)
     }
@@ -271,7 +289,7 @@ impl Editor {
         self.selection = fit(self.selection.start)..fit(self.selection.end);
     }
 
-    fn cursor(&self) -> usize {
+    pub(crate) fn cursor(&self) -> usize {
         if self.reversed { self.selection.start } else { self.selection.end }
     }
 
@@ -288,7 +306,8 @@ impl Editor {
         cx.notify();
     }
 
-    fn go(&mut self, to: usize, select: bool, window: &Window, cx: &mut Context<Self>) {
+    pub(crate) fn go(&mut self, to: usize, select: bool, window: &Window, cx: &mut Context<Self>) {
+        self.close_list(cx);
         if select {
             let anchor = if self.reversed { self.selection.end } else { self.selection.start };
             self.reversed = to < anchor;
@@ -467,7 +486,7 @@ impl Editor {
         self.replace(range, text, typing, window, cx);
     }
 
-    fn replace(
+    pub(crate) fn replace(
         &mut self,
         range: Range<usize>,
         text: &str,
@@ -498,12 +517,18 @@ impl Editor {
             range = range.start.min(to)..range.start.max(to);
         }
         if !range.is_empty() {
+            let open = self.completing.is_open();
             self.replace(range, "", true, window, cx);
+            // 出しているときだけ、消した後の文字で集め直す。
+            self.suggest_later(open, window, cx);
         }
     }
 
     /// 前の行の字下げを引き継ぐ。
     fn newline(&mut self, _: &Newline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.take_candidate(false, window, cx) {
+            return;
+        }
         let Some(document) = self.document(cx) else { return };
         let range = document.line_range(document.line_of(self.selection.start));
         let before = &document.text()[range.start..self.selection.start.max(range.start)];
@@ -513,6 +538,9 @@ impl Editor {
     }
 
     fn indent(&mut self, _: &Indent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.take_candidate(true, window, cx) || self.next_stop(window, cx) {
+            return;
+        }
         self.insert("  ", false, window, cx);
     }
 
@@ -642,6 +670,7 @@ impl Editor {
     }
 
     fn wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.close_list(cx);
         self.scroll -= event.delta.pixel_delta(self.line_height).y;
         self.reveal = None;
         cx.notify();
@@ -676,6 +705,19 @@ impl Editor {
         }
         before.push(total);
         self.rows = Rows { key: Some(key), before };
+    }
+
+    /// 描いた中での、その場所の1字分の枠。
+    pub(crate) fn spot(&self, at: usize, cx: &App) -> Option<Bounds<Pixels>> {
+        let document = self.document(cx)?;
+        let line = document.line_of(at);
+        let range = document.line_range(line);
+        let display = Display::new(document.line(line), range.start, None);
+        let at = display.to_display(at.checked_sub(range.start)?);
+        let layout = self.layout.as_ref()?;
+        let row = layout.rows.iter().rfind(|row| row.line == line && row.range.start <= at)?;
+        let x = layout.text_left + row.shaped.x_for_index(at - row.range.start);
+        Some(Bounds::new(point(x, row.top), size(px(1.), self.line_height)))
     }
 
     /// 変換中の行の文字と、その先頭の本文での位置。
@@ -792,6 +834,8 @@ impl EntityInputHandler for Editor {
         };
         let text = self.model.read(cx).typed(target.start, text);
         self.replace(target, &text, true, window, cx);
+        let auto = self.model.read(cx).settings.complete;
+        self.suggest_later(!text.is_empty() && (auto || self.completing.is_open()), window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -802,6 +846,7 @@ impl EntityInputHandler for Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_list(cx);
         if self.composing.is_none() && !self.selection.is_empty() {
             self.insert("", false, window, cx);
         }
@@ -954,7 +999,11 @@ impl Element for EditorElement {
         }
         let rows = std::mem::take(&mut prepaint.rows);
         let text_left = prepaint.text_left;
-        self.editor.update(cx, |editor, _| {
+        self.editor.update(cx, |editor, cx| {
+            // 窓の大きさが変わると、候補を出す場所がずれる。
+            if editor.layout.as_ref().is_some_and(|layout| layout.bounds != bounds) {
+                editor.close_list(cx);
+            }
             editor.layout = Some(Layout { bounds, text_left, rows });
         });
     }
@@ -1069,6 +1118,23 @@ impl Editor {
                 let shaped = shape(display.text[from..to].to_owned(), &part, window);
                 let last = to == display.text.len();
                 let x = |at: usize| text_left + shaped.x_for_index(at - from);
+                // 見つかった場所。いま選んでいる1つを濃くする。
+                let near = self.marks.partition_point(|mark| mark.end < range.start);
+                for mark in &self.marks[near..] {
+                    if mark.start > range.end {
+                        break;
+                    }
+                    let start = display.to_display(mark.start.max(range.start) - range.start);
+                    let end = display.to_display(mark.end.min(range.end) - range.start);
+                    let (start, end) = (start.max(from), end.min(to));
+                    // 空の一致は、細い線で示す。
+                    let (width, on) = (x(end.max(start)) - x(start), *mark == self.selection);
+                    if start < end || mark.is_empty() && start <= to && end >= from {
+                        let area = size(width.max(px(2.)), height);
+                        let color = alpha(theme.accent, if on { 0.45 } else { 0.16 });
+                        result.marks.push((Bounds::new(point(x(start), top), area), color));
+                    }
+                }
                 // 選択
                 let selected =
                     self.selection.start.max(range.start)..self.selection.end.min(range.end);
@@ -1259,8 +1325,22 @@ impl Render for Editor {
             SelectRight => |this, window, cx| this.step(true, false, true, window, cx),
             SelectWordLeft => |this, window, cx| this.step(false, true, true, window, cx),
             SelectWordRight => |this, window, cx| this.step(true, true, true, window, cx),
-            Up => |this, window, cx| this.vertical(-1, false, window, cx),
-            Down => |this, window, cx| this.vertical(1, false, window, cx),
+            Up => |this, window, cx| {
+                if !this.move_choice(-1, cx) {
+                    this.vertical(-1, false, window, cx)
+                }
+            },
+            Down => |this, window, cx| {
+                if !this.move_choice(1, cx) {
+                    this.vertical(1, false, window, cx)
+                }
+            },
+            Suggest => |this, window, cx| this.suggest(true, window, cx),
+            Cancel => |this, _window, cx| {
+                if !this.close_list(cx) {
+                    cx.propagate();
+                }
+            },
             SelectUp => |this, window, cx| this.vertical(-1, true, window, cx),
             SelectDown => |this, window, cx| this.vertical(1, true, window, cx),
             PageUp => |this, window, cx| this.vertical(-this.page(), false, window, cx),
@@ -1293,6 +1373,7 @@ impl Render for Editor {
         .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
         .on_scroll(cx.listener(Self::wheel))
         .child(EditorElement { editor: cx.entity(), theme })
+        .children(self.render_list(theme, window, cx))
     }
 }
 

@@ -23,6 +23,7 @@ pub mod glyph {
     pub const RESTORE: &str = "\u{E923}";
     pub const CLOSE: &str = "\u{E8BB}";
     pub const DOWN: &str = "\u{E70D}";
+    pub const UP: &str = "\u{E70E}";
     pub const CHECK: &str = "\u{E73E}";
     pub const SEARCH: &str = "\u{E721}";
     pub const LEFT: &str = "\u{E76B}";

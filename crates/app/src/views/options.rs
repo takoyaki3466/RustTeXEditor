@@ -104,8 +104,10 @@ impl Root {
             move |this, _, _, cx| this.model.update(cx, |model, cx| model.set_live(!on, cx)),
         ));
         rows.push(self.option("入力に合わせて更新", control).into_any_element());
-        let switches: [(&'static str, Get); 1] =
-            [("入力した句読点を、文書の形に直す", |s| &mut s.convert_typed)];
+        let switches: [(&'static str, Get); 2] = [
+            ("入力の候補を自動で出す", |s| &mut s.complete),
+            ("入力した句読点を、文書の形に直す", |s| &mut s.convert_typed),
+        ];
         for (number, (label, get)) in switches.into_iter().enumerate() {
             let on = *get(&mut settings.clone());
             let control = switch(("option", number), label, on, &theme).on_click(cx.listener(

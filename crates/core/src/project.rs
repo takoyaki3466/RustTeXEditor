@@ -191,12 +191,36 @@ impl Project {
                 }
                 _ => {
                     let kind = kind_of(extension.as_deref().unwrap_or(""));
+                    if is_bibliography(&path) && size <= MAX_TEXT {
+                        seen.insert(path.clone());
+                        self.load_bibliography(&path);
+                    }
                     self.assets.push(Asset { path, kind, size });
                 }
             }
         }
         self.files.retain(|path, file| seen.contains(path) || file.document.is_modified());
         Ok(())
+    }
+
+    /// 文献のファイルも、検索と置換のために本文として持つ。ほかのアプリで直されることが多いので、
+    /// ここで変えていなければ、ディスクの内容に合わせる。読めないものは、ただの素材のままにする。
+    fn load_bibliography(&mut self, path: &str) {
+        let Ok(bytes) = fs::read(self.folder.join(path)) else { return };
+        let known = self.files.get(path);
+        if known.is_some_and(|file| file.document.is_modified() || file.disk == digest(&bytes)) {
+            return;
+        }
+        let Detected::Certain(encoding) = encoding::detect(&bytes) else { return };
+        let Some(text) = encoding.decode(&bytes) else { return };
+        self.keep(path, text, encoding, &bytes);
+    }
+
+    fn keep(&mut self, path: &str, text: String, encoding: Encoding, bytes: &[u8]) {
+        let document = Document::new(text, encoding, self.syntax.verbatim.clone());
+        let index = Arc::new(Index::build(&document, &self.syntax));
+        let index = Mutex::new((Some(document.revision()), index));
+        self.files.insert(path.to_owned(), File { document, index, disk: digest(bytes) });
     }
 
     /// 文字コードを指定して読む。指定がなければ、設定、自動判定の順。
@@ -228,10 +252,7 @@ impl Project {
             self.settings.encodings.insert(path.to_owned(), encoding.name().to_owned());
             self.undecided.retain(|(undecided, _)| undecided != path);
         }
-        let document = Document::new(text, encoding, self.syntax.verbatim.clone());
-        let index = Arc::new(Index::build(&document, &self.syntax));
-        let index = Mutex::new((Some(document.revision()), index));
-        self.files.insert(path.to_owned(), File { document, index, disk: digest(&bytes) });
+        self.keep(path, text, encoding, &bytes);
         Ok(())
     }
 
@@ -732,6 +753,10 @@ pub(crate) fn walk(root: &Path, folder: &Path, found: &mut Vec<Found>) -> io::Re
 
 pub fn is_style(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, e)| matches!(&*e.to_ascii_lowercase(), "sty" | "cls"))
+}
+
+pub fn is_bibliography(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case("bib"))
 }
 
 fn kind_of(extension: &str) -> AssetKind {

@@ -92,6 +92,10 @@ fn records(model: &Model) -> Vec<Record> {
         .collect();
     paths.dedup();
     let read = |path: &String| {
+        // 保存していない変更も見せる。
+        if let Some(document) = project.document(path) {
+            return Some(bibliography::records(document.text()));
+        }
         let bytes = std::fs::read(project.folder.join(path)).ok()?;
         let encoding = match encoding::detect(&bytes) {
             Detected::Certain(encoding) => encoding,

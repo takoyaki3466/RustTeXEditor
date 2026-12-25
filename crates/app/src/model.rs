@@ -12,7 +12,7 @@ use te_core::diagnostics::{self, Diagnostic};
 use te_core::document::Edit;
 use te_core::engine;
 use te_core::fixes::Context as Rules;
-use te_core::project::{Project, SaveError};
+use te_core::project::{Project, SaveError, is_bibliography};
 use te_core::rules::{Facts, Profile, Punctuation, Severity};
 use te_core::synctex::{self, Sync};
 use te_core::template::{Library, Package};
@@ -137,7 +137,7 @@ impl Model {
 
     pub fn open(&mut self, path: &Path, cx: &mut Context<Self>) {
         match Project::open(path) {
-            Ok(project) if project.files.is_empty() => {
+            Ok(project) if project.files.keys().all(|path| is_bibliography(path)) => {
                 self.say("TeX のファイルがありません", cx);
             }
             Ok(project) => {
@@ -147,7 +147,7 @@ impl Model {
                     .map(|name| name.to_string_lossy().into_owned())
                     .filter(|name| project.files.contains_key(name))
                     .or_else(|| project.root().map(str::to_owned))
-                    .or_else(|| project.files.keys().next().cloned())
+                    .or_else(|| project.files.keys().find(|path| !is_bibliography(path)).cloned())
                     .unwrap_or_default();
                 self.current = first_with_headings(&project, &self.current);
                 self.cursor = 0;

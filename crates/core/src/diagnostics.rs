@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::explain::explain;
 use crate::index::{Environment, Index, Problem, Span, is_code, is_tabular};
 use crate::lexer::Kind;
-use crate::project::{AssetKind, Project, RelationKind, is_style};
+use crate::project::{AssetKind, Project, RelationKind, is_bibliography, is_style};
 use crate::rules::{Action, Facts, Position, Profile, Rule, Severity};
 use crate::texlog::{Message, Topic};
 
@@ -105,7 +105,12 @@ pub fn check(project: &Project, profile: &Profile, facts: &Facts) -> Vec<Diagnos
     let mut paths = project.reachable();
     let rooted = !paths.is_empty();
     if !rooted {
-        paths = project.files.keys().filter(|path| !is_style(path)).cloned().collect();
+        paths = project
+            .files
+            .keys()
+            .filter(|path| !is_style(path) && !is_bibliography(path))
+            .cloned()
+            .collect();
     }
     for path in &paths {
         syntax(&mut check, path);
@@ -336,6 +341,7 @@ fn unused(check: &mut Check<'_>, paths: &[String]) {
             .files
             .iter()
             .filter(|(path, _)| !paths.contains(path) && !is_style(path))
+            .filter(|(path, _)| !is_bibliography(path))
             .filter(|(path, _)| check.project.index(path).is_some_and(|i| i.class.is_none()))
             .map(|(path, _)| format!("「{path}」は読み込まれていません")),
     );
