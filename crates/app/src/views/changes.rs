@@ -90,6 +90,11 @@ impl Root {
                     let title = if new { "数式を入れる" } else { "数式を編集" };
                     (title.into(), self.formula_edits(popup, board.read(cx), cx)?)
                 }
+                Body::Flow(chart) => {
+                    let new = popup.pin.is_none();
+                    let title = if new { "フローを入れる" } else { "フローを編集" };
+                    (title.into(), self.flow_edits(popup, chart.read(cx), cx)?)
+                }
                 Body::Works(works) => ("引用を入れる".into(), self.cite_edits(works, cx)?),
                 _ => return Err("変えるところはありません".into()),
             },
@@ -251,7 +256,7 @@ impl Root {
         let inserts = match &popup.body {
             Body::Form(form) => form.task.inserts() || form.task == Task::AddWork,
             Body::Works(_) => true,
-            Body::Formula(_) => popup.pin.is_none(),
+            Body::Formula(_) | Body::Flow(_) => popup.pin.is_none(),
             _ => false,
         };
         if !self.model.update(cx, |model, cx| model.apply_at(edits, &title, inserts, cx)) {

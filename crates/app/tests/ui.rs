@@ -1324,6 +1324,142 @@ async fn find(driver: &Driver, cx: &mut AsyncApp) {
     pause(cx, 100).await;
 }
 
+/// フローチャートの画面。キーボードだけで書いて加え、読み直して直し、はみ出しを直す。
+async fn flow(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
+    let root = folder.join("文書/main.tex");
+    driver.model(cx, |model, cx| {
+        model.open(&root, cx);
+        model.change_settings(cx, |settings| settings.live = false);
+    });
+    until("文書が開く", 10, cx, |cx| driver.model(cx, |model, _| model.project.is_some())).await;
+    driver.key("escape", cx);
+    driver.model(cx, |model, cx| model.show("report.tex", Some(0..0), cx));
+    pause(cx, 300).await;
+    let before = driver.text("report.tex", cx);
+    let press = async |keys: &'static str, cx: &mut AsyncApp| {
+        for key in keys.split(' ') {
+            driver.key(key, cx);
+            pause(cx, 20).await;
+        }
+        pause(cx, 100).await;
+    };
+    let open = async |cx: &mut AsyncApp| {
+        driver.with(cx, |root, window, cx| root.show_form(Task::Flow, window, cx));
+        pause(cx, 400).await;
+    };
+    let texts = |cx: &mut AsyncApp| -> Vec<String> {
+        driver.with(cx, |root, _, cx| {
+            let chart = root.chart().expect("フローの画面が出ていない");
+            chart.read(cx).flow().steps.iter().map(|step| step.text.clone()).collect()
+        })
+    };
+    let resize = |width: f32, height: f32, cx: &mut AsyncApp| {
+        driver.with(cx, |_, window, _| window.resize(gpui::size(gpui::px(width), gpui::px(height))))
+    };
+
+    driver.go("\\section{考察}", cx);
+    open(cx).await;
+    driver.shot("50-flow", cx).await;
+    // 「処理」の行から始まる。判断と、「いいえ」側の手順を足す。
+    press("enter x > 0 alt-3", cx).await;
+    assert_eq!(texts(cx), ["開始", "処理", "x>0", "終了"]);
+    press("enter n o alt-right", cx).await;
+    press("enter alt-left y e s", cx).await;
+    assert_eq!(texts(cx), ["開始", "処理", "x>0", "no", "yes", "終了"]);
+    press("up up", cx).await;
+    driver.shot("51-flow-decision", cx).await;
+    // 行き先が未定の判断があれば、加えずにそこへ移る。
+    press("down down enter alt-3 a", cx).await;
+    press("ctrl-enter", cx).await;
+    assert_eq!(driver.screen(cx), "flow");
+    assert!(driver.with(cx, |root, _, _| root.message().is_some()), "未定を知らせない");
+    driver.shot("52-flow-unset", cx).await;
+    // 「処理」へ戻す。
+    press("up up up up enter", cx).await;
+    assert!(driver.with(cx, |root, _, _| root.message().is_none()), "知らせが残る");
+    driver.with(cx, |root, _, cx| {
+        let chart = root.chart().unwrap();
+        let flow = chart.read(cx).flow().clone();
+        assert!(flow.troubles().is_empty(), "{:?}", flow.troubles());
+        assert_eq!(flow.target(5, 1), Some(1));
+        assert_eq!((flow.target(2, 0), flow.target(2, 1)), (Some(4), Some(3)));
+    });
+    driver.shot("53-flow-loop", cx).await;
+    driver.with(cx, |root, _, cx| root.widen(true, cx));
+    driver.shot("54-flow-wide", cx).await;
+    driver.with(cx, |root, _, cx| root.widen(false, cx));
+    resize(820., 480., cx);
+    pause(cx, 300).await;
+    driver.shot("55-flow-820", cx).await;
+    // 下の行へ移ると、そこまで送られる。
+    press("tab tab tab", cx).await;
+    driver.shot("55b-flow-820-end", cx).await;
+    resize(1280., 800., cx);
+    pause(cx, 300).await;
+    press("tab f l o w", cx).await;
+    press("ctrl-enter", cx).await;
+    assert_eq!(
+        driver.screen(cx),
+        "changes",
+        "{:?}",
+        driver.with(cx, |root, _, _| { root.message().map(str::to_owned) })
+    );
+    driver.shot("56-flow-changes", cx).await;
+    press("ctrl-enter", cx).await;
+    let after = driver.text("report.tex", cx);
+    assert!(after.contains("\\begin{tikzpicture}") && after.contains("{x$>$0}"), "{after}");
+    assert!(driver.text("main.tex", cx).contains("\\usetikzlibrary"));
+
+    // 開き直して、長くする。はみ出しと直し方が出て、選ぶと収まる。
+    driver.go("{yes}", cx);
+    open(cx).await;
+    assert_eq!(texts(cx), ["開始", "処理", "x>0", "no", "yes", "a", "終了"]);
+    driver.with(cx, |root, _, cx| {
+        root.confirm_flow(cx);
+        assert_eq!(root.message(), Some("変えるところはありません"));
+    });
+    for _ in 0..12 {
+        press("enter b", cx).await;
+    }
+    if tex {
+        until("本文の高さを測る", 60, cx, |cx| {
+            driver.with(cx, |root, _, cx| root.chart().unwrap().read(cx).is_measured())
+        })
+        .await;
+    }
+    let remedies = driver.with(cx, |root, _, cx| root.chart().unwrap().read(cx).remedies());
+    println!("直し方：{remedies:?}");
+    driver.shot("57-flow-tall", cx).await;
+    driver.with(cx, |root, _, cx| {
+        root.chart().unwrap().update(cx, |chart, cx| chart.use_remedy("2つの図に分ける", cx));
+    });
+    assert!(driver.with(cx, |root, _, cx| root.chart().unwrap().read(cx).remedies()).is_empty());
+    driver.shot("58-flow-split", cx).await;
+    press("ctrl-enter ctrl-enter", cx).await;
+    assert!(driver.text("report.tex", cx).contains("\\caption{flow（続き）}\\label{fig:flow-2}"));
+    assert!(
+        driver.text("report.tex", cx).ends_with(&before[before.find("\\section{考察}").unwrap()..])
+    );
+    if tex {
+        driver.build(cx).await;
+        let found = driver.model(cx, |model, _| model.problems());
+        assert!(!found.iter().any(|d| d.rule == "tall-figure"), "{found:?}");
+        driver.shot("59-flow-built", cx).await;
+    }
+
+    // 手で変えた図は、開かずに理由を出す。
+    driver.go("minimum size=8mm", cx);
+    driver.model(cx, |model, cx| {
+        let at = model.cursor;
+        model.edit(Edit::insert(at, "fill=red, "), false, cx);
+    });
+    pause(cx, 200).await;
+    let count = driver.with(cx, |root, _, _| root.screens().len());
+    open(cx).await;
+    assert_eq!(driver.with(cx, |root, _, _| root.screens().len()), count);
+    assert!(driver.model(cx, |model, _| model.notice.clone()).unwrap().contains("手で"));
+}
+
 /// 数式の画面。キーボードだけで組み立て、直し、組んだ見た目を出す。
 async fn math(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
     let root = folder.join("文書/main.tex");
@@ -1502,7 +1638,7 @@ async fn complete(driver: &Driver, cx: &mut AsyncApp) {
     driver.model(cx, |model, cx| model.edit(all, false, cx));
 }
 
-const PARTS: [&str; 8] = ["main", "new", "input", "math", "live", "export", "fix", "kits"];
+const PARTS: [&str; 9] = ["main", "new", "input", "math", "flow", "live", "export", "fix", "kits"];
 
 fn main() {
     let part = std::env::var("TE_PART").unwrap_or_default();
@@ -1561,6 +1697,8 @@ fn main() {
                 new(&driver, &folder, tex, cx).await;
             } else if part == "input" {
                 input(&driver, &folder, cx).await;
+            } else if part == "flow" {
+                flow(&driver, &folder, tex, cx).await;
             } else if part == "math" {
                 math(&driver, &folder, tex, cx).await;
             } else if tex {

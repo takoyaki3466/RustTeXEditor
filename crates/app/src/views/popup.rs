@@ -14,6 +14,7 @@ use te_core::diagnostics::Diagnostic;
 
 use super::changes::{Proposal, Source, Stamp};
 use super::compare::Compare;
+use super::flow::Chart;
 use super::form::Form;
 use super::formula::Board;
 use super::grid::Grid;
@@ -47,6 +48,7 @@ pub(super) enum Body {
     Form(Form),
     Grid(Grid),
     Formula(Entity<Board>),
+    Flow(Entity<Chart>),
     /// 表の幅を収める直し方。
     Width,
     Search,
@@ -80,7 +82,7 @@ pub(super) struct Popup {
     /// 断ったときの操作と、そのときの本文とカーソル。動いたら `message` を見直す。
     pub(super) refused: Option<(Source, Stamp)>,
     pub(super) folded: bool,
-    wide: bool,
+    pub(super) wide: bool,
     /// 図解を再生した回数。
     pub(super) plays: usize,
     /// 長い一覧を、どこまで出すか。
@@ -96,6 +98,7 @@ impl Body {
             Self::Form(_) => "form",
             Self::Grid(_) => "grid",
             Self::Formula(_) => "formula",
+            Self::Flow(_) => "flow",
             Self::Width => "width",
             Self::Search => "search",
             Self::Works(_) => "works",
@@ -121,6 +124,7 @@ impl Body {
             self,
             Self::Grid(_)
                 | Self::Formula(_)
+                | Self::Flow(_)
                 | Self::Templates
                 | Self::Template(_)
                 | Self::Compare(_)
@@ -208,6 +212,7 @@ impl Root {
             Body::Form(form) => form.inputs(cx).into_iter().next(),
             Body::Grid(grid) => Some(grid.input.read(cx).focus_handle(cx)),
             Body::Formula(board) => Some(board.focus_handle(cx)),
+            Body::Flow(chart) => Some(chart.focus_handle(cx)),
             Body::Search => Some(self.query.read(cx).focus_handle(cx)),
             _ => None,
         }
@@ -279,6 +284,7 @@ impl Root {
             Body::Form(form) => form.is_filled(cx),
             Body::Grid(grid) => grid.is_filled(cx),
             Body::Formula(board) => board.read(cx).is_filled(cx),
+            Body::Flow(chart) => chart.read(cx).is_filled(cx),
             _ => false,
         };
         if filled {
@@ -501,6 +507,8 @@ impl Root {
             Body::Grid(_) => "表を編集".into(),
             Body::Formula(_) if popup.pin.is_some() => "数式を編集".into(),
             Body::Formula(_) => "数式を入れる".into(),
+            Body::Flow(_) if popup.pin.is_some() => "フローを編集".into(),
+            Body::Flow(_) => "フローを入れる".into(),
             Body::Width => "表の幅を収める".into(),
             Body::Search => "検索".into(),
             Body::Works(_) => "文献".into(),
@@ -693,6 +701,7 @@ impl Root {
             Body::Form(form) => self.render_form(popup, form, cx),
             Body::Grid(grid) => self.render_grid(popup, grid, cx),
             Body::Formula(board) => self.render_formula(popup, board, cx),
+            Body::Flow(chart) => self.render_flow(popup, chart, cx),
             Body::Width => self.render_width(popup, cx),
             Body::Search => self.render_search(popup, cx),
             Body::Works(works) => self.render_works(popup, works, cx),

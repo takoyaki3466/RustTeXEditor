@@ -37,6 +37,7 @@ pub fn icon(glyph: &'static str, size: f32) -> Div {
 /// 線の太さをそろえた、24×24 の絵。色は文字と同じになる。
 pub mod drawing {
     pub const FIGURE: &str = include_str!("../assets/icons/figure.svg");
+    pub const FLOW: &str = include_str!("../assets/icons/flow.svg");
     pub const TABLE: &str = include_str!("../assets/icons/table.svg");
     pub const FORMULA: &str = include_str!("../assets/icons/formula.svg");
     pub const CODE: &str = include_str!("../assets/icons/code.svg");

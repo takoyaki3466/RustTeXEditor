@@ -45,6 +45,7 @@ pub(super) struct Field {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Task {
     Figure,
+    Flow,
     Table,
     Formula,
     Code,
@@ -66,8 +67,9 @@ pub enum Task {
 }
 
 impl Task {
-    pub(super) const INSERT: [(Self, &'static str, &'static str); 8] = [
+    pub(super) const INSERT: [(Self, &'static str, &'static str); 9] = [
         (Self::Figure, "図", drawing::FIGURE),
+        (Self::Flow, "フロー", drawing::FLOW),
         (Self::Table, "表", drawing::TABLE),
         (Self::Formula, "数式", drawing::FORMULA),
         (Self::Code, "コード", drawing::CODE),
@@ -202,6 +204,9 @@ impl Root {
         }
         if task == Task::Formula {
             return self.show_formula(window, cx);
+        }
+        if task == Task::Flow {
+            return self.show_flow(window, cx);
         }
         let model = self.model.read(cx);
         let Some(project) = &model.project else { return };
@@ -501,7 +506,7 @@ impl Root {
                 fields.push(Self::field("key", "文献の名前", "", "自動", window, cx));
             }
             // 一覧から開く。
-            Task::Cite | Task::Formula | Task::EditWork => return,
+            Task::Cite | Task::Formula | Task::Flow | Task::EditWork => return,
             Task::Punctuation => {
                 title = "句読点をそろえる".to_owned();
                 let ruled = model.profile.punctuation(&model.facts).and_then(|(style, _)| style);
@@ -1206,7 +1211,7 @@ impl Root {
                     }
                 }
             }
-            Task::Cite | Task::Formula => return Err("文献を選んでください".into()),
+            Task::Cite | Task::Formula | Task::Flow => return Err("文献を選んでください".into()),
             Task::AddWork => {
                 let kind = Kind::ALL[form.choice("mode").min(3)].0;
                 if kind.fields().iter().all(|key| form.text(key, cx).is_empty()) {

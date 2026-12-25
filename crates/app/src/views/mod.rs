@@ -7,6 +7,7 @@ mod create;
 mod diagrams;
 mod export;
 mod find;
+mod flow;
 mod form;
 mod formula;
 mod grid;
@@ -51,6 +52,7 @@ use crate::widgets::{button, capsule, drawing, glyph, icon, link, motion, source
 actions!(
     texeditor,
     [
+        Proceed,
         Build,
         Save,
         Open,
@@ -81,6 +83,7 @@ const PAGE: usize = 30;
 
 pub fn bind_keys(cx: &mut App) {
     formula::bind_keys(cx);
+    flow::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("f5", Build, None),
         KeyBinding::new("ctrl-shift-e", Export, None),
@@ -99,6 +102,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ZoomReset, None),
         KeyBinding::new("escape", Cancel, None),
+        KeyBinding::new("ctrl-enter", Proceed, None),
         KeyBinding::new("enter", input::Enter, Some(create::CONTEXT)),
     ]);
 }
@@ -586,7 +590,9 @@ impl Root {
     }
 
     /// ソースの左の、入れるものの並び。
-    fn insert_bar(&self, cx: &mut Context<Self>) -> Div {
+    fn insert_bar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        // 低い窓では詰めて、すべて見えるようにする。
+        let height = if window.viewport_size().height < px(520.) { 40. } else { 46. };
         let theme = self.theme;
         let hover = theme.ink(0.07);
         let items = Task::INSERT.into_iter().map(|(task, name, picture)| {
@@ -595,7 +601,7 @@ impl Root {
                 .role(Role::Button)
                 .aria_label(format!("{name}を入れる"))
                 .relative()
-                .h(px(46.))
+                .h(px(height))
                 .rounded(px(12.))
                 .flex()
                 .flex_col()
@@ -709,6 +715,10 @@ impl Root {
         }
         if self.copied_at(cx).is_some() {
             found.push(("コードを写し直す", Target::Refresh));
+        }
+        let flow = model.project.as_ref().and_then(|p| p.document(&model.current));
+        if flow.is_some_and(|d| te_core::chart::at(d.text(), &index, at).is_some()) {
+            found.push(("フローを編集", Target::Form(Task::Flow)));
         }
         if grid::table_at(&index, at).is_some() {
             found.push(("表を編集", Target::Table));
@@ -1305,6 +1315,15 @@ impl Render for Root {
                     this.find(window, cx);
                 }
             }))
+            // 入力欄を離れずに、確認へ進み、加える。
+            .on_action(cx.listener(|this, _: &Proceed, _, cx| match this.screen() {
+                _ if this.create.is_some() || this.export.is_some() => {}
+                "changes" => this.accept(cx),
+                "formula" => this.confirm_formula(cx),
+                "flow" => this.confirm_flow(cx),
+                "form" => this.submit(cx),
+                _ => {}
+            }))
             .on_action(cx.listener(|this, _: &input::Enter, window, cx| match this.screen() {
                 _ if this.create.is_some() => this.run_create(cx),
                 _ if this.export.is_some() => this.enter_export(cx),
@@ -1365,7 +1384,7 @@ impl Render for Root {
             )
             .child(self.header(window, cx))
             .child(self.sidebar(cx))
-            .when(ready, |d| d.child(self.insert_bar(cx)))
+            .when(ready, |d| d.child(self.insert_bar(window, cx)))
             .children(self.render_popups(window.viewport_size(), cx))
             .children(self.render_menu(window, cx))
             .children(self.render_export(cx))

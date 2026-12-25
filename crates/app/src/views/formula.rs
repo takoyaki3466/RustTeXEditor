@@ -332,6 +332,9 @@ impl Board {
 
     /// 探しているものの、最初の1つを入れる。
     fn put_found(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.query.read(cx).text().trim().is_empty() {
+            return cx.emit(Finished);
+        }
         let Some(source) = self.tiles(cx).into_iter().next().map(|tile| tile.source) else {
             return;
         };

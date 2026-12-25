@@ -398,12 +398,18 @@ fn breadth(text: &str) -> f32 {
     total
 }
 
-pub fn measure(step: &Step) -> Size {
-    let inner = match step.shape {
+/// 文字を置く幅。
+pub fn inner(shape: Shape) -> f32 {
+    match shape {
         Shape::Decision => INNER,
         Shape::Data => DATA,
+        Shape::Connector => 8.,
         _ => WIDTH - 4.,
-    };
+    }
+}
+
+pub fn measure(step: &Step) -> Size {
+    let inner = inner(step.shape);
     let lines = (breadth(&step.text) * EM / (inner * 0.97)).ceil().max(1.);
     let height = lines * LINE;
     match step.shape {
@@ -626,7 +632,12 @@ fn route(
         // 左の端だけは、列の左を外へ向かって使う。
         if number == 0 { places.x(part, 0) - away } else { places.x(part, number - 1) + away }
     };
-    let number = if side == Side::East { column + 1 } else { column };
+    let columns = places.column.iter().max().map_or(1, |last| last + 1);
+    let mut number = if side == Side::East { column + 1 } else { column };
+    // 右が空いていれば外側を回り、ほかの線や文字をよける。
+    if side == Side::East && (number..columns).all(|c| places.is_free(part, c, first..first + 1)) {
+        number = columns;
+    }
     let mut points = vec![start];
     if same {
         let y = level(to);
@@ -1061,7 +1072,7 @@ pub fn remedies(flow: &Flow, limit: Limit, shrink: bool, split: bool) -> Vec<Rem
     if split {
         let parts = [plain, tight]
             .into_iter()
-            .find_map(|style| divided(flow, |flow| fits(flow, style)).map(|flows| (style, flows)));
+            .find_map(|style| self::split(flow, style, limit).map(|flows| (style, flows)));
         if let Some((style, flows)) = parts {
             add("2つの図に分ける".into(), String::new(), style, flows);
         }
@@ -1081,6 +1092,11 @@ pub fn remedies(flow: &Flow, limit: Limit, shrink: bool, split: bool) -> Vec<Rem
         }
     }
     found
+}
+
+/// それぞれが収まるように、2つの図に分ける。
+pub fn split(flow: &Flow, style: Style, limit: Limit) -> Option<Vec<Flow>> {
+    divided(flow, |part| limit.holds(&layout(part, style)))
 }
 
 /// 前半がなるべく長くなるように、2つに分ける。つなぎの印は1組だけ使う。
