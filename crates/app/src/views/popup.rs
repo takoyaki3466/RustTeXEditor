@@ -7,14 +7,15 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnimationExt as _, AnyElement, App, Context, Div, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, Pixels, Role, Size, Window, div, point, prelude::*, px,
+    AnimationExt as _, AnyElement, App, Context, Div, Entity, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, Pixels, Role, Size, Window, div, point, prelude::*, px,
 };
 use te_core::diagnostics::Diagnostic;
 
 use super::changes::{Proposal, Source, Stamp};
 use super::compare::Compare;
 use super::form::Form;
+use super::formula::Board;
 use super::grid::Grid;
 use super::templates::Detail;
 use super::versions::Versions;
@@ -45,6 +46,7 @@ pub(super) enum Body {
     Problem(Diagnostic),
     Form(Form),
     Grid(Grid),
+    Formula(Entity<Board>),
     /// 表の幅を収める直し方。
     Width,
     Search,
@@ -93,6 +95,7 @@ impl Body {
             Self::Problem(_) => "problem",
             Self::Form(_) => "form",
             Self::Grid(_) => "grid",
+            Self::Formula(_) => "formula",
             Self::Width => "width",
             Self::Search => "search",
             Self::Works(_) => "works",
@@ -117,6 +120,7 @@ impl Body {
         matches!(
             self,
             Self::Grid(_)
+                | Self::Formula(_)
                 | Self::Templates
                 | Self::Template(_)
                 | Self::Compare(_)
@@ -203,6 +207,7 @@ impl Root {
         match &popup.body {
             Body::Form(form) => form.inputs(cx).into_iter().next(),
             Body::Grid(grid) => Some(grid.input.read(cx).focus_handle(cx)),
+            Body::Formula(board) => Some(board.focus_handle(cx)),
             Body::Search => Some(self.query.read(cx).focus_handle(cx)),
             _ => None,
         }
@@ -273,6 +278,7 @@ impl Root {
         let filled = match &popup.body {
             Body::Form(form) => form.is_filled(cx),
             Body::Grid(grid) => grid.is_filled(cx),
+            Body::Formula(board) => board.read(cx).is_filled(cx),
             _ => false,
         };
         if filled {
@@ -493,6 +499,8 @@ impl Root {
             Body::Problems | Body::Problem(_) => "問題".into(),
             Body::Form(form) => form.title.clone(),
             Body::Grid(_) => "表を編集".into(),
+            Body::Formula(_) if popup.pin.is_some() => "数式を編集".into(),
+            Body::Formula(_) => "数式を入れる".into(),
             Body::Width => "表の幅を収める".into(),
             Body::Search => "検索".into(),
             Body::Works(_) => "文献".into(),
@@ -684,6 +692,7 @@ impl Root {
             Body::Problem(problem) => self.render_problem(popup, problem, cx),
             Body::Form(form) => self.render_form(popup, form, cx),
             Body::Grid(grid) => self.render_grid(popup, grid, cx),
+            Body::Formula(board) => self.render_formula(popup, board, cx),
             Body::Width => self.render_width(popup, cx),
             Body::Search => self.render_search(popup, cx),
             Body::Works(works) => self.render_works(popup, works, cx),

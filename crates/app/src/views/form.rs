@@ -12,7 +12,7 @@ use te_core::figure::{self, Content, Size};
 use te_core::fixes;
 use te_core::index::Index;
 use te_core::insert::{self, Shape};
-use te_core::outline::{self, Formula};
+use te_core::outline;
 use te_core::pages::{self, Listing, LongTable, Paging, Repeat};
 use te_core::project::AssetKind;
 use te_core::project::is_image;
@@ -148,7 +148,6 @@ impl Form {
             }
             (Task::PageCode, "closed") => mode == 0,
             (Task::PageCode, "ranges") => mode == 2,
-            (Task::Formula, "label") => mode >= 2,
             (Task::Code | Task::EditCode, "look" | "numbers" | "frame" | "size") => {
                 self.choice("style") == 1
             }
@@ -201,6 +200,9 @@ impl Root {
         if task == Task::Cite {
             return self.show_works(cx);
         }
+        if task == Task::Formula {
+            return self.show_formula(window, cx);
+        }
         let model = self.model.read(cx);
         let Some(project) = &model.project else { return };
         let Some(document) = project.document(&model.current) else { return };
@@ -252,11 +254,6 @@ impl Root {
                 fields.push(Self::field("caption", "題", "", "", window, cx));
                 fields.push(Self::field("rows", "行", "3", "", window, cx));
                 fields.push(Self::field("columns", "列", "3", "", window, cx));
-            }
-            Task::Formula => {
-                title = "数式を入れる".to_owned();
-                fields.push(choice("mode", "形", &["文中", "独立", "番号つき", "複数行"], 2));
-                fields.push(Self::field("label", "ラベル", "", "eq:名前", window, cx));
             }
             Task::Code => {
                 title = "コードを入れる".to_owned();
@@ -504,7 +501,7 @@ impl Root {
                 fields.push(Self::field("key", "文献の名前", "", "自動", window, cx));
             }
             // 一覧から開く。
-            Task::Cite | Task::EditWork => return,
+            Task::Cite | Task::Formula | Task::EditWork => return,
             Task::Punctuation => {
                 title = "句読点をそろえる".to_owned();
                 let ruled = model.profile.punctuation(&model.facts).and_then(|(style, _)| style);
@@ -1007,33 +1004,6 @@ impl Root {
                     "\\begin{{table}}[htbp]{newline}  \\centering{newline}{first}{second}\\end{{table}}{newline}"
                 ))?);
             }
-            Task::Formula => {
-                let kind = [Formula::Inline, Formula::Display, Formula::Numbered, Formula::Aligned]
-                    [form.choice("mode")];
-                let label = form.text("label", cx);
-                if labels.contains(&label) {
-                    return Err("同じラベルがあります".into());
-                }
-                if label.contains(['{', '}', '\\', '%', '#', ',']) {
-                    return Err("ラベルに使えない文字があります".into());
-                }
-                let body = outline::formula(kind, &label, newline);
-                if kind == Formula::Aligned {
-                    packages.push("amsmath".into());
-                }
-                edits.push(if place(Shape::InMath).is_ok() {
-                    // 数式の中では、複数行だけが入れ子にできる。
-                    if kind != Formula::Aligned {
-                        return Err("数式の中に入れられるのは「複数行」だけです".into());
-                    }
-                    Edit::insert(at, outline::nested(newline))
-                } else if kind == Formula::Inline {
-                    place(Shape::Inline)?;
-                    Edit::insert(at, body)
-                } else {
-                    block(body)?
-                });
-            }
             Task::Code => {
                 let path = form.text("file", cx);
                 if path.is_empty() {
@@ -1236,7 +1206,7 @@ impl Root {
                     }
                 }
             }
-            Task::Cite => return Err("文献を選んでください".into()),
+            Task::Cite | Task::Formula => return Err("文献を選んでください".into()),
             Task::AddWork => {
                 let kind = Kind::ALL[form.choice("mode").min(3)].0;
                 if kind.fields().iter().all(|key| form.text(key, cx).is_empty()) {

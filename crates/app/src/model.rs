@@ -20,6 +20,7 @@ use te_core::template::{Library, Package};
 use crate::build::{Export, Live, Past, Running};
 use crate::pdf::Pdf;
 use crate::settings::{Last, Paths, Settings};
+use crate::typeset::Typesetting;
 
 /// 入力が止まってから、索引と検査をやり直すまで。
 const QUIET: Duration = Duration::from_millis(250);
@@ -66,6 +67,7 @@ pub struct Model {
     pub built: Option<Built>,
     pub(crate) building: Option<Running>,
     pub(crate) live: Live,
+    pub(crate) typesetting: Typesetting,
     pub export: Export,
     pub(crate) past: Past,
     /// 出力を始める前に見せた問題と、上書きしてよいと答えたか。
@@ -106,6 +108,7 @@ impl Model {
             built: None,
             building: None,
             live: Live::default(),
+            typesetting: Typesetting::default(),
             export: Export::Idle,
             past: Past::default(),
             warned: Vec::new(),

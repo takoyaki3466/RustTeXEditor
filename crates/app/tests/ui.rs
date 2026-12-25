@@ -233,9 +233,20 @@ async fn scenario(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) 
 
     // 数式、参照、見出し、コード。
     driver.go("前処理を", cx);
-    driver
-        .form(Task::Formula, &[("mode", "番号つき"), ("label", "eq:new")], "08-formula", cx)
-        .await;
+    pause(cx, 60).await;
+    driver.with(cx, |root, window, cx| {
+        root.show_form(Task::Formula, window, cx);
+        let board = root.board().expect("数式の画面が出ない");
+        board.update(cx, |board, cx| {
+            board.write("E=mc", window, cx);
+            board.name("eq:new", window, cx);
+        });
+    });
+    driver.shot("08-formula", cx).await;
+    driver.with(cx, |root, _, cx| {
+        root.confirm_formula(cx);
+        assert_eq!(root.screen(), "changes", "{:?}", root.message());
+    });
     driver.accept(cx);
     driver.go("前処理を", cx);
     driver.form(Task::Reference, &[("label", "eq:new")], "09-reference", cx).await;
@@ -1313,6 +1324,114 @@ async fn find(driver: &Driver, cx: &mut AsyncApp) {
     pause(cx, 100).await;
 }
 
+/// 数式の画面。キーボードだけで組み立て、直し、組んだ見た目を出す。
+async fn math(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
+    let root = folder.join("文書/main.tex");
+    driver.model(cx, |model, cx| {
+        model.open(&root, cx);
+        model.change_settings(cx, |settings| settings.live = false);
+    });
+    until("文書が開く", 10, cx, |cx| driver.model(cx, |model, _| model.project.is_some())).await;
+    driver.key("escape", cx);
+    driver.model(cx, |model, cx| model.show("report.tex", Some(0..0), cx));
+    pause(cx, 300).await;
+    let before = (driver.text("report.tex", cx), driver.text("main.tex", cx));
+    let press = async |keys: &'static str, cx: &mut AsyncApp| {
+        for key in keys.split(' ') {
+            driver.key(key, cx);
+            pause(cx, 20).await;
+        }
+        pause(cx, 100).await;
+    };
+    let open = |cx: &mut AsyncApp| {
+        driver.with(cx, |root, window, cx| root.show_form(Task::Formula, window, cx));
+    };
+    let written = |cx: &mut AsyncApp| {
+        driver.with(cx, |root, _, cx| {
+            let board = root.board().expect("数式の画面が出ていない");
+            board.read(cx).source_text(cx)
+        })
+    };
+    let drawn = async |cx: &mut AsyncApp| {
+        until("数式が組める", 60, cx, |cx| {
+            driver.with(cx, |root, _, cx| root.board().unwrap().read(cx).is_drawn())
+        })
+        .await;
+    };
+    let resize = |width: f32, height: f32, cx: &mut AsyncApp| {
+        driver.with(cx, |_, window, _| window.resize(gpui::size(gpui::px(width), gpui::px(height))))
+    };
+
+    // 記号は名前で探す。空の枠があれば、確認へ進まずにそこへ移る。
+    driver.go("前処理を", cx);
+    open(cx);
+    pause(cx, 200).await;
+    press("y =", cx).await;
+    press("\\ f r a c enter", cx).await;
+    assert!(written(cx).contains("\\frac"), "{}", written(cx));
+    press("1 enter", cx).await;
+    assert_eq!(driver.screen(cx), "formula");
+    assert!(driver.with(cx, |root, _, _| root.message().is_some()), "空の枠を知らせない");
+    driver.shot("40-formula-empty", cx).await;
+    press("n tab \\ s u m enter", cx).await;
+    driver.shot("41-formula", cx).await;
+    println!("組み立てた式：{}", written(cx));
+    press("i = 1 tab n", cx).await;
+    assert!(written(cx).contains("\\sum_{i=1}^{n}"), "{}", written(cx));
+    assert!(driver.with(cx, |root, _, _| root.message().is_none()), "知らせが残る");
+    press("ctrl-z ctrl-y", cx).await;
+    if tex {
+        drawn(cx).await;
+        driver.shot("42-formula-drawn", cx).await;
+    }
+    for group in 1..8 {
+        driver.with(cx, |root, _, cx| {
+            root.board().unwrap().update(cx, |board, cx| board.show_group(group, cx));
+        });
+        driver.shot(&format!("43-formula-group{group}"), cx).await;
+    }
+    resize(820., 480., cx);
+    pause(cx, 300).await;
+    driver.shot("44-formula-820", cx).await;
+    resize(1280., 800., cx);
+    pause(cx, 300).await;
+    driver.key("escape", cx);
+    assert_eq!(driver.text("report.tex", cx), before.0, "閉じただけで変わった");
+
+    // あるものを開いて閉じても、ソースは変わらない。直した所だけが変わる。
+    let source = concat!(
+        "\\begin{align}\n  a  &= \\frac{ 1 }{x_i^2} % 注\n  \\\\\n",
+        "  b &= \\unknown{q} \\left( \\sqrt[3]{c} \\right)\n\\end{align}\n",
+    );
+    driver.model(cx, |model, cx| {
+        model.show("report.tex", Some(0..0), cx);
+        model.edit(Edit::insert(0, source), false, cx);
+    });
+    pause(cx, 200).await;
+    driver.go("\\unknown", cx);
+    pause(cx, 100).await;
+    open(cx);
+    pause(cx, 200).await;
+    assert_eq!(written(cx), source.trim_end());
+    driver.shot("45-formula-edit", cx).await;
+    driver.with(cx, |root, _, cx| {
+        root.confirm_formula(cx);
+        assert_eq!(root.message(), Some("変えるところはありません"));
+    });
+    press("ctrl-end + d", cx).await;
+    println!("直した式：{}", written(cx));
+    driver.with(cx, |root, _, cx| {
+        root.confirm_formula(cx);
+        assert_eq!(root.screen(), "changes", "{:?}", root.message());
+    });
+    driver.shot("46-formula-changes", cx).await;
+    driver.accept(cx);
+    let after = driver.text("report.tex", cx);
+    assert!(after.contains("a  &= \\frac{ 1 }{x_i^2} % 注\n") && after.contains("\\unknown{q}"));
+    assert!(after.ends_with(&before.0), "{after}");
+    println!("足したパッケージ：{}", driver.text("main.tex", cx) != before.1);
+}
+
 async fn complete(driver: &Driver, cx: &mut AsyncApp) {
     let before = driver.text("report.tex", cx);
     let shown = |cx: &mut AsyncApp| driver.with(cx, |root, _, cx| root.candidates(cx));
@@ -1383,7 +1502,7 @@ async fn complete(driver: &Driver, cx: &mut AsyncApp) {
     driver.model(cx, |model, cx| model.edit(all, false, cx));
 }
 
-const PARTS: [&str; 7] = ["main", "new", "input", "live", "export", "fix", "kits"];
+const PARTS: [&str; 8] = ["main", "new", "input", "math", "live", "export", "fix", "kits"];
 
 fn main() {
     let part = std::env::var("TE_PART").unwrap_or_default();
@@ -1442,6 +1561,8 @@ fn main() {
                 new(&driver, &folder, tex, cx).await;
             } else if part == "input" {
                 input(&driver, &folder, cx).await;
+            } else if part == "math" {
+                math(&driver, &folder, tex, cx).await;
             } else if tex {
                 pdf(&driver, &folder, &part, cx).await;
             }

@@ -8,6 +8,7 @@ mod diagrams;
 mod export;
 mod find;
 mod form;
+mod formula;
 mod grid;
 mod looks;
 mod options;
@@ -79,6 +80,7 @@ const ROW: f32 = 34.;
 const PAGE: usize = 30;
 
 pub fn bind_keys(cx: &mut App) {
+    formula::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("f5", Build, None),
         KeyBinding::new("ctrl-shift-e", Export, None),
@@ -713,6 +715,8 @@ impl Root {
             if index.ancestor(index.environment_at(at), |name| name == "table").is_some() {
                 found.push(("ページをまたぐ表にする", Target::Form(Task::LongTable)));
             }
+        } else if index.math.iter().any(|math| math.span.start < at && at < math.span.end) {
+            found.push(("数式を編集", Target::Form(Task::Formula)));
         } else if self.float_at(&index, at, cx).is_some() {
             found.push(("図を編集", Target::Form(Task::EditFloat)));
         }

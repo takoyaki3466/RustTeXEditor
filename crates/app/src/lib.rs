@@ -12,6 +12,7 @@ pub mod progress;
 pub mod settings;
 pub mod system;
 pub mod theme;
+pub mod typeset;
 pub mod views;
 pub mod widgets;
 pub mod wrap;

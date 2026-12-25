@@ -48,7 +48,7 @@ impl Pdf {
         Ok(Arc::new(RenderImage::new([image::Frame::new(self.bitmap(page, width)?)])))
     }
 
-    fn bitmap(&self, page: usize, width: u32) -> Result<image::RgbaImage> {
+    pub(crate) fn bitmap(&self, page: usize, width: u32) -> Result<image::RgbaImage> {
         let options = PdfPageRenderOptions::new()?;
         options.SetDestinationWidth(width)?;
         options.SetBitmapEncoderId(BitmapEncoder::BmpEncoderId()?)?;

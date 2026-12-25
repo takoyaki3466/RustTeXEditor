@@ -171,6 +171,12 @@ fn work(
     result
 }
 
+impl Live {
+    pub(crate) fn is_too_large(&self) -> bool {
+        self.too_large
+    }
+}
+
 impl Model {
     // ---- 入力に合わせた更新 ----
 
@@ -228,7 +234,7 @@ impl Model {
     }
 
     /// 組み方。まだプログラムの場所は入れない。
-    fn job(&self) -> Result<Job, String> {
+    pub(crate) fn job(&self) -> Result<Job, String> {
         let project = self.project.as_ref().ok_or("文書がありません")?;
         let root = project.root().ok_or("最初に読むファイルを選んでください")?.to_owned();
         let engine = self.engine().ok_or("使う TeX を設定で選んでください")?;
@@ -245,6 +251,11 @@ impl Model {
         self.live.wait = None;
         self.live.since = None;
         if self.building.is_some() {
+            return;
+        }
+        if self.typesetting.comes_first() {
+            // 数式を先に組む。
+            self.live.again = Some(forced || self.live.again == Some(true));
             return;
         }
         if self.is_unchecked() {
@@ -436,6 +447,28 @@ impl Model {
             self.say("PDF を作れませんでした", cx);
         }
         unsettled
+    }
+
+    /// 数式を組むために、自動の更新を止める。利用者が求めたものなら、止めずに偽を返す。
+    pub(crate) fn give_way(&mut self) -> bool {
+        match &self.building {
+            None => true,
+            Some(running) if running.goal == Goal::Live && !running.forced => {
+                running.cancel.store(true, Ordering::Relaxed);
+                self.live.again.get_or_insert(false);
+                false
+            }
+            Some(_) => false,
+        }
+    }
+
+    /// 数式を組み終えたので、待たせていた更新を始める。
+    pub(crate) fn resume(&mut self, cx: &mut Context<Self>) {
+        if self.building.is_none()
+            && let Some(forced) = self.live.again.take()
+        {
+            self.wait(QUIET, forced, cx);
+        }
     }
 
     pub fn is_building(&self) -> bool {

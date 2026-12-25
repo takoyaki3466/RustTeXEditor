@@ -498,7 +498,7 @@ impl Root {
 }
 
 /// 違う部分だけを置き換える編集。
-fn difference(old: &str, new: &str) -> Edit {
+pub(super) fn difference(old: &str, new: &str) -> Edit {
     let mut start = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
     while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
         start -= 1;

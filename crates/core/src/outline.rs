@@ -87,25 +87,6 @@ pub enum Formula {
     Aligned,
 }
 
-pub fn formula(kind: Formula, label: &str, newline: &str) -> String {
-    let label = if label.is_empty() { String::new() } else { format!("\\label{{{label}}}") };
-    match kind {
-        Formula::Inline => "$x$".into(),
-        Formula::Display => format!("\\[{newline}  x{newline}\\]{newline}"),
-        Formula::Numbered => {
-            format!("\\begin{{equation}}{label}{newline}  x{newline}\\end{{equation}}{newline}")
-        }
-        Formula::Aligned => format!(
-            "\\begin{{align}}{label}{newline}  a &= b \\\\{newline}  c &= d{newline}\\end{{align}}{newline}"
-        ),
-    }
-}
-
-/// 数式の中に入れる、複数行の式。
-pub fn nested(newline: &str) -> String {
-    format!("\\begin{{aligned}}{newline}  a &= b \\\\{newline}  c &= d{newline}\\end{{aligned}}")
-}
-
 /// ラベルのない数式や図表に、ラベルを付ける。
 pub fn add_label(index: &Index, environment: usize, label: &str) -> Result<Edit, &'static str> {
     if label.is_empty() || label.contains(['{', '}', '\\', '%', '#', ',', '\n']) {

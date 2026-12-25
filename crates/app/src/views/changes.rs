@@ -85,6 +85,11 @@ impl Root {
                     (form.title.clone(), self.edits_of(popup, form, cx)?)
                 }
                 Body::Grid(grid) => ("表を編集".into(), self.grid_edits(popup, grid, cx)?),
+                Body::Formula(board) => {
+                    let new = popup.pin.is_none();
+                    let title = if new { "数式を入れる" } else { "数式を編集" };
+                    (title.into(), self.formula_edits(popup, board.read(cx), cx)?)
+                }
                 Body::Works(works) => ("引用を入れる".into(), self.cite_edits(works, cx)?),
                 _ => return Err("変えるところはありません".into()),
             },
@@ -246,6 +251,7 @@ impl Root {
         let inserts = match &popup.body {
             Body::Form(form) => form.task.inserts() || form.task == Task::AddWork,
             Body::Works(_) => true,
+            Body::Formula(_) => popup.pin.is_none(),
             _ => false,
         };
         if !self.model.update(cx, |model, cx| model.apply_at(edits, &title, inserts, cx)) {
