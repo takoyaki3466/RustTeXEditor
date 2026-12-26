@@ -6,6 +6,7 @@ use std::ops::Range;
 use crate::document::{Document, Edit};
 use crate::index::{Index, Named, Span};
 use crate::outline::check_text;
+use crate::project::Project;
 use crate::rules::Punctuation;
 
 const LIST: &str = "thebibliography";
@@ -102,6 +103,49 @@ pub fn style<'a>(bodies: impl Iterator<Item = &'a str>, text: Option<Punctuation
         title: if quoted { ("``", "''") } else { ("「", "」") },
         paren: if !has("（") && has("(") { (" (", ")") } else { ("（", "）") },
     }
+}
+
+/// 文書にある文献と同じ書き方。
+pub fn style_in(project: &Project, text: Option<Punctuation>) -> Style {
+    let mut bodies = Vec::new();
+    for path in project.reachable() {
+        let (Some(document), Some(index)) = (project.document(&path), project.index(&path)) else {
+            continue;
+        };
+        let text = document.text();
+        bodies.extend(items(text, &index).into_iter().map(|item| text[item.body].to_owned()));
+    }
+    style(bodies.iter().map(String::as_str), text)
+}
+
+/// 一覧のあるファイル（なければルート文書）に1件を足す。ファイルと編集と、使った名前を返す。
+pub fn add_to(
+    project: &Project,
+    kind: Kind,
+    key: &str,
+    body: &str,
+) -> Result<(String, Edit, String), &'static str> {
+    let paths = project.reachable();
+    let mut known = Vec::new();
+    let mut list = None;
+    for path in &paths {
+        let (Some(document), Some(index)) = (project.document(path), project.index(path)) else {
+            continue;
+        };
+        known.extend(items(document.text(), &index).into_iter().map(|item| item.key));
+        if list.is_none() && has_list(&index) {
+            list = Some(path.as_str());
+        }
+    }
+    let key = if key.is_empty() { free_key(kind, &known) } else { key.to_owned() };
+    if known.contains(&key) {
+        return Err("同じ名前の文献があります");
+    }
+    let file = list.or(project.root()).ok_or("最初に読むファイルを選んでください")?;
+    let (document, index) =
+        project.document(file).zip(project.index(file)).ok_or("参考文献を読めません")?;
+    let edit = add(document, &index, &key, body)?;
+    Ok((file.to_owned(), edit, key))
 }
 
 impl Style {

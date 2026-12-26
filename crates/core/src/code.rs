@@ -174,6 +174,16 @@ pub(crate) fn mark(path: &str, lines: &Lines) -> String {
     format!("{MARK}{path}{range}")
 }
 
+/// 写したコードの前に注釈の行があれば、その始まり。なければ `at` のまま。
+pub(crate) fn start_with_mark(text: &str, at: usize) -> usize {
+    let line = text[..at].rfind('\n').map_or(0, |found| found + 1);
+    let Some(end) = line.checked_sub(1).filter(|_| text[line..at].trim().is_empty()) else {
+        return at;
+    };
+    let above = text[..end].rfind('\n').map_or(0, |found| found + 1);
+    if text[above..end].trim_start().starts_with(MARK) { above } else { at }
+}
+
 /// 本文へ写す書き方。元のファイルを注釈に残し、後で写し直せるようにする。
 pub fn copied(
     backend: CodeBackend,

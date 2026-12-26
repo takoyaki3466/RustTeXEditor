@@ -7,7 +7,6 @@ use te_core::encoding::{self, Detected};
 use te_core::index::Span;
 use te_core::insert::{self, Shape};
 use te_core::project::RelationKind;
-use te_core::rules::Action;
 
 use super::form::{Edits, Task};
 use super::popup::{Body, Popup};
@@ -57,26 +56,14 @@ pub(super) fn listed(model: &Model) -> Vec<Work> {
 
 /// 文書にある文献と同じ書き方。
 pub(super) fn style_of(model: &Model) -> Style {
-    let Some(project) = &model.project else { return bibliography::style([].into_iter(), None) };
-    let mut bodies = Vec::new();
-    for path in project.reachable() {
-        let (Some(document), Some(index)) = (project.document(&path), project.index(&path)) else {
-            continue;
-        };
-        let text = document.text();
-        let items = bibliography::items(text, &index);
-        bodies.extend(items.into_iter().map(|item| text[item.body].to_owned()));
+    match &model.project {
+        Some(project) => bibliography::style_in(project, model.punctuation()),
+        None => bibliography::style([].into_iter(), None),
     }
-    bibliography::style(bodies.iter().map(String::as_str), model.punctuation())
 }
 
-/// 引用に使う命令。テンプレートに決まりがあれば、それを使う。
 pub(super) fn cite(model: &Model) -> String {
-    let ruled = model.profile.active(&model.facts).find_map(|rule| match &rule.action {
-        Action::Reference { command, .. } if command.contains("cite") => Some(command.clone()),
-        _ => None,
-    });
-    ruled.unwrap_or_else(|| "cite".to_owned())
+    te_core::place::cite_command(&model.profile, &model.facts)
 }
 
 /// 文書が読む `.bib` の中身。

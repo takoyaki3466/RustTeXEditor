@@ -30,6 +30,8 @@ pub struct Settings {
     pub encodings: BTreeMap<String, String>,
     /// 一覧で自動判定できない見出しのコマンドと階層。
     pub headings: BTreeMap<String, u8>,
+    /// `texed commit` のときに、組めることを条件にする。
+    pub commit_build: bool,
     pub output: crate::output::Settings,
 }
 
@@ -221,6 +223,24 @@ impl Project {
         let index = Arc::new(Index::build(&document, &self.syntax));
         let index = Mutex::new((Some(document.revision()), index));
         self.files.insert(path.to_owned(), File { document, index, disk: digest(bytes) });
+    }
+
+    /// 読んだときの、ディスクの内容のハッシュ。
+    pub fn disk(&self, path: &str) -> Option<[u8; 32]> {
+        self.files.get(path).map(|file| file.disk)
+    }
+
+    /// 開いているファイルの本文を、同じ文字コードの `bytes` に取り替える。ディスクには触れない。
+    pub fn overlay(&mut self, path: &str, bytes: &[u8]) -> io::Result<()> {
+        let missing = || io::Error::other(format!("「{path}」がありません"));
+        let file = self.files.get(path).ok_or_else(missing)?;
+        let (encoding, disk) = (file.document.encoding(), file.disk);
+        let text = encoding.decode(bytes).ok_or_else(missing)?;
+        self.keep(path, text, encoding, bytes);
+        if let Some(file) = self.files.get_mut(path) {
+            file.disk = disk;
+        }
+        Ok(())
     }
 
     /// 文字コードを指定して読む。指定がなければ、設定、自動判定の順。

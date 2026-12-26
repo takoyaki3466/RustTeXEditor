@@ -12,6 +12,7 @@ use te_core::diagnostics::{self, Diagnostic};
 use te_core::document::Edit;
 use te_core::engine;
 use te_core::fixes::Context as Rules;
+use te_core::place;
 use te_core::project::{Project, SaveError, is_bibliography};
 use te_core::rules::{Facts, Profile, Punctuation, Severity};
 use te_core::synctex::{self, Sync};
@@ -19,7 +20,7 @@ use te_core::template::{Library, Package};
 
 use crate::build::{Export, Live, Past, Running};
 use crate::pdf::Pdf;
-use crate::settings::{Last, Paths, Settings};
+use crate::settings::{Last, Paths, Settings, Store};
 use crate::typeset::Typesetting;
 
 /// 入力が止まってから、索引と検査をやり直すまで。
@@ -91,7 +92,7 @@ impl EventEmitter<Event> for Model {}
 impl Model {
     pub fn new(paths: Paths, cx: &mut App) -> Entity<Self> {
         let settings = paths.load();
-        let library = Library::new(template_folders(&paths));
+        let library = Library::new(paths.template_folders());
         cx.new(|_| Self {
             paths,
             settings,
@@ -256,12 +257,9 @@ impl Model {
         project.settings.engine.clone().or(package).or_else(guess)
     }
 
-    /// 外部プログラムの許可を結び付ける名前。もらった文書が自分に許可を出せないように、
-    /// 文書のフォルダには置かず、利用者の設定に置く。
     fn permission_key(&self) -> String {
-        let folder = self.project.as_ref().map(|p| p.folder.to_string_lossy().into_owned());
-        let key = self.package.as_ref().map(Package::key).unwrap_or_default();
-        format!("{}|{key}", folder.unwrap_or_default())
+        let folder = self.project.as_ref().map(|p| p.folder.as_path());
+        place::permission_key(folder.unwrap_or(Path::new("")), self.package.as_ref())
     }
 
     pub fn allows_programs(&self) -> bool {
@@ -538,9 +536,8 @@ impl Model {
 
     /// 文書の句読点の形。テンプレートの決まりを、文書の設定より優先する。
     pub fn punctuation(&self) -> Option<Punctuation> {
-        let ruled = self.profile.punctuation(&self.facts).and_then(|(style, _)| style);
-        let chosen = self.project.as_ref().and_then(|p| p.settings.punctuation.clone());
-        ruled.or_else(|| Punctuation::parse(&chosen?))
+        let chosen = self.project.as_ref().and_then(|p| p.settings.punctuation.as_deref());
+        place::punctuation(&self.profile, &self.facts, chosen)
     }
 
     pub fn edit(&mut self, edit: Edit, typing: bool, cx: &mut Context<Self>) {
@@ -712,20 +709,6 @@ impl Model {
             _ => false,
         }
     }
-}
-
-/// 利用者の置き場所を先に、同梱のものを後に見る。
-fn template_folders(paths: &Paths) -> Vec<PathBuf> {
-    let mut folders = vec![paths.templates.clone()];
-    if let Some(folder) =
-        std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()))
-    {
-        folders.push(folder.join("templates"));
-    }
-    // 開発中は、ソースの中のものを使う。
-    #[cfg(debug_assertions)]
-    folders.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates"));
-    folders
 }
 
 pub fn now() -> u64 {

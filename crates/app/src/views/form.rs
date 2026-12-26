@@ -262,7 +262,7 @@ impl Root {
             }
             Task::Code => {
                 title = "コードを入れる".to_owned();
-                let (backend, outside) = code_rule(&model.profile, &model.facts);
+                let (backend, outside) = te_core::place::code_backend(&model.profile, &model.facts);
                 let codes = assets(AssetKind::Code);
                 let first = (!codes.is_empty()).then_some(0);
                 fields.push(Field {
@@ -584,21 +584,7 @@ impl Root {
     ) -> Result<(String, Edit, String), String> {
         let model = self.model.read(cx);
         let project = model.project.as_ref().ok_or("文書がありません")?;
-        let known: Vec<String> = works::listed(model).into_iter().map(|work| work.key).collect();
-        let key = if key.is_empty() { bibliography::free_key(kind, &known) } else { key };
-        if known.contains(&key) {
-            return Err("同じ名前の文献があります".into());
-        }
-        let paths = project.reachable();
-        let mut lists = paths
-            .iter()
-            .filter(|path| project.index(path).is_some_and(|index| bibliography::has_list(&index)));
-        let file = lists.next().map(String::as_str).or(project.root());
-        let file = file.ok_or("最初に読むファイルを選んでください")?;
-        let (document, index) =
-            project.document(file).zip(project.index(file)).ok_or("参考文献を読めません")?;
-        let edit = bibliography::add(document, &index, &key, body)?;
-        Ok((file.to_owned(), edit, key))
+        Ok(bibliography::add_to(project, kind, &key, body)?)
     }
 
     /// カーソルを囲む図か表。
@@ -1015,7 +1001,7 @@ impl Root {
                     return Err("ファイルを選んでください".into());
                 }
                 let lines = lines_of(&form.text("lines", cx))?;
-                let (backend, outside) = code_rule(&model.profile, &model.facts);
+                let (backend, outside) = te_core::place::code_backend(&model.profile, &model.facts);
                 let language = Language::of(&path);
                 let source = std::fs::read(project.folder.join(&path))
                     .map_err(|_| "ファイルを読めません")?;
@@ -1466,13 +1452,8 @@ impl Root {
     }
 }
 
-/// URL を書く命令と、要るパッケージ。
 fn url_command(model: &crate::model::Model) -> (String, Option<String>) {
-    let ruled = model.profile.active(&model.facts).find_map(|rule| match &rule.action {
-        Action::Url { command, package } => Some((command.clone(), package.clone())),
-        _ => None,
-    });
-    ruled.unwrap_or(("url".to_owned(), Some("url".to_owned())))
+    te_core::place::url_command(&model.profile, &model.facts)
 }
 
 fn style_fields(fields: &mut Vec<Field>, style: &Style) {
@@ -1486,7 +1467,6 @@ fn style_fields(fields: &mut Vec<Field>, style: &Style) {
     fields.push(Field { key: "frame", label: "枠", control: Control::Switch(style.frame) });
 }
 
-/// テンプレートが決めたコードの載せ方。
 /// コードをページの途中で切ってよいか。テンプレートに書かれていなければ `None`。
 fn page_break(model: &crate::model::Model) -> Option<bool> {
     model.profile.active(&model.facts).find_map(|rule| match &rule.action {
@@ -1522,21 +1502,6 @@ pub(super) fn page_risk(form: &Form, model: &crate::model::Model) -> String {
         Task::LongTable => "表の位置は、書いた場所に決まります".into(),
         _ => String::new(),
     }
-}
-
-fn code_rule(
-    profile: &te_core::rules::Profile,
-    facts: &te_core::rules::Facts,
-) -> (CodeBackend, bool) {
-    profile
-        .active(facts)
-        .find_map(|rule| match &rule.action {
-            Action::Code { backends, external, .. } => {
-                Some((*backends.first().unwrap_or(&CodeBackend::Listings), *external))
-            }
-            _ => None,
-        })
-        .unwrap_or((CodeBackend::Listings, true))
 }
 
 fn current_place(text: &str, environment: &te_core::index::Environment) -> Placement {

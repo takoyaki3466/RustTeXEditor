@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+pub use te_core::place::Paths;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,30 +82,14 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Paths {
-    pub settings: PathBuf,
-    pub log: PathBuf,
-    /// 利用者が取り込んだテンプレート。
-    pub templates: PathBuf,
+/// 設定の読み書き。
+pub trait Store {
+    fn load(&self) -> Settings;
+    fn save(&self, settings: &Settings);
 }
 
-impl Paths {
-    /// `TEXEDITOR_DATA` は、試験で本物の設定に触れないためのもの。
-    pub fn from_env() -> Self {
-        let folder = std::env::var_os("TEXEDITOR_DATA").map(PathBuf::from).unwrap_or_else(|| {
-            std::env::var_os("APPDATA")
-                .map_or_else(std::env::temp_dir, PathBuf::from)
-                .join("RustTexEditor")
-        });
-        Self {
-            settings: folder.join("settings.toml"),
-            log: folder.join("error.log"),
-            templates: folder.join("templates"),
-        }
-    }
-
-    pub fn load(&self) -> Settings {
+impl Store for Paths {
+    fn load(&self) -> Settings {
         let Ok(text) = std::fs::read_to_string(&self.settings) else { return Settings::default() };
         match toml::from_str::<Settings>(&text) {
             Ok(settings) => settings.cleaned(),
@@ -115,7 +100,7 @@ impl Paths {
         }
     }
 
-    pub fn save(&self, settings: &Settings) {
+    fn save(&self, settings: &Settings) {
         let result = toml::to_string(settings).map_err(std::io::Error::other).and_then(|text| {
             if let Some(folder) = self.settings.parent() {
                 std::fs::create_dir_all(folder)?;

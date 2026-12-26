@@ -4514,6 +4514,7 @@ dependencies = [
  "flate2",
  "regex",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "similar",
  "toml 1.2.3+spec-1.1.0",
@@ -4557,6 +4558,14 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "unicode-segmentation",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "texed"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "te-core",
 ]
 
 [[package]]
