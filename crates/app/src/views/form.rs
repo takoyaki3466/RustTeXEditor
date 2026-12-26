@@ -1566,6 +1566,17 @@ pub(super) fn lines_of(text: &str) -> Result<Option<RangeInclusive<usize>>, Stri
     }
 }
 
+/// 新しいファイルを書く。守るべき元のファイルがないので、別名を経ずに書き、失敗したら書きかけを消す。
+fn write_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::options().write(true).create_new(true).open(path)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    written.inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
 /// ファイルを文書のフォルダへ写す。同じ名前があれば、番号を付ける。
 fn bring(folder: &std::path::Path, path: &std::path::Path, name: &str) -> std::io::Result<String> {
     let path = te_core::project::plain(&path.canonicalize()?);
@@ -1584,7 +1595,7 @@ fn bring(folder: &std::path::Path, path: &std::path::Path, name: &str) -> std::i
         };
         let target = folder.join(&candidate);
         if !target.exists() {
-            te_core::project::write_whole(&target, &bytes)?;
+            write_new(&target, &bytes)?;
             return Ok(candidate);
         }
         if std::fs::read(&target)? == bytes {
