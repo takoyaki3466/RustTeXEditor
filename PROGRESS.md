@@ -2,22 +2,18 @@
 
 ## 引き継ぎ
 ### 決定事項
-- `SPEC.md` は「追加分」（A1〜A7、B1〜B6）、進捗バー、「追加分2（新しい文書）」、「追加分3（入力の支援）」まで実装済み。push は利用者の指示があるときだけ（`origin` = github.com/takoyaki3466/RustTeXEditor、公開。作者メールの公開は了承済み）。画面の土台は `../TaskManagerForRust`（GPUI の注意点は、そちらの `PROGRESS.md`）
-- 新しい文書を置く処理は `te_core::create` を通す（既存のものに触れず、失敗したら作ったものだけを消す）。窓の中央に出す画面の枠は `views/export.rs` の `sheet`・`line`・`centered` を使う
-- TeX Live 2026 は `C:/texlive/2026`（PATH は変えない。アプリが自動で探す）。実験III のルートは `main.tex`
-- `Diagnostic::span` は調べ直すまで古いので、直し方は `Model::fixes` を通す。変更は `Proposal` にして `Model::apply` で加える。TeX を含む文字は `widgets::source` で出す
-- 通し確認（`--test ui`）は `TE_PART` で main・new・image・input・math・flow・live・export・fix・kits に分けて動かし、「通し確認 …：成功」が10そろえば合格（同時に動かすのは5つまで）。窓は触らない
+- `SPEC.md` は追加分3まで実装済み、**追加分4（エージェント向けの CLI `texed`）は承認済みで実装中**。設計は聞き直さない。Gemini は使わない。段階ごとにテストが通ったら main にコミットし、push は利用者の指示があるときだけ（`origin` は公開）。`.architect/` と `AGENTS.md` のその1行は、公開するか未定なのでコミットに含めない（部分ステージ）
+- 追加分4で決めた細部（SPEC の変更履歴に未記入）：`fix` は番号でなく内容のハッシュの ID（`k…`）／`at` に `start`・`end` も可／`show` は見出しなら節の全部、フローは `flow` に渡せる手順／ビルド中は `temp` のロックを放し、rev が同じときだけ commit／`do --build` は組めなくても編集を残し終了コード 4／どちらかにそろえるだけのテンプレートでは、句読点を文書の多い方に合わせる／JSON のキーは文字順
+- 通し確認（`--test ui`）は `TE_PART`（main new image input math flow live export fix kits）に分けて同時5つまで、窓は触らない。終了コードでなく「通し確認 …：成功」が10そろうかで判断する。TeX Live 2026 は `C:/texlive/2026`（自動で見つかる）
 ### 変更済みファイル
-- 実装はすべて main にコミットし、`00faa8f` まで push 済み（追加分3は未 push）。未コミット：`AGENTS.md` の `.architect/` の1行と `.architect/`（公開リポジトリなので、利用者が決めるまで入れない）
-- 配布物は `target/dist/`（コミットしない）：zip・msi（追加分3まで入り）と、第三者向けの説明書 `RustTexEditorの使い方.pdf`（追加分3の前のもの。A4・3ページ。元は https://claude.ai/artifact/6jRaQPnkxeAXVhDM2i4fZF 、非公開）
+- コミット済み `bbb0894`（未 push）：段階1と、段階2の操作・commit・rebase（`crates/core` の `elements` `desk` `gate` `session` `place` `operations/{mod,fields,text}`、`crates/cli`、`tests/agent.rs`）
+- **未コミット（段階3と、段階4のビルド）**：`operations/float.rs`（fig table code flow）、`operations/source.rs`（url bib cite math fix）、`compile.rs`（`temp/build/` で組む・前の結果の再利用）、`crates/cli/tests/cli.rs`、これに伴う `session` `desk` `live` `flow` `punctuation` `operations/{mod,text}`・`crates/cli`・`tests/agent.rs` の変更。`AGENTS.md`・`PROGRESS.md` も未コミット
 ### 残タスク
-- 画像を足すとアプリごと消える件は直した（利用者の了承済み）。PNG を `write_whole`（別名で書いて名前を変える）で続けて3枚作ると、3枚目でプロセスが外から止められていた。新しいファイルなので、`form.rs` の `write_new` で直接書く。止めていたものはウイルスバスターと見ているが、確証はない。PNG を続けて書く処理を足すときは、`write_whole` を使わない
-- `../../` 以上にある画像は pLaTeX で組めない
-- 未確認：msi の実際のインストール（展開と exe の起動だけ確認）、CI の実行。入力の遅れは中央値 26 ms（目安 25 ms）
-- 原因不明：PDF を表示した後に閉じると終了コードが 2170（0x87A。DXGI の番号で、Windows の記録にも同じ番号の異常終了がある）。終了コードだけで判断せず、「成功」の行を見る
+- 検査の状態：`--test agent` は26件成功（ビルドと句読点の変更より前）。`--test cli` は5件中3件が失敗し、直した後（試験の文書を ltjsarticle に、`ref` の形、句読点）の再実行は中断した。画面の通し確認は、`place.rs` への移動の後まだ一度も動かしていない
+- 段階4の残り：E6 の計測（release、約5,000行で `map` と `do` が中央値 100 ms 以内。超えたら 10 ms 超の部分だけキャッシュ）、E7 の画面の自動読み直しと通し確認の `reload` の組（`crates/app/src/build.rs` の `watch` は `.tex` を見ていない）
+- 段階5：`docs/CLI.md`、`agents/texed/SKILL.md`、`scripts/bench_cli.py`、README・THIRD-PARTY、zip・msi（`texed.exe` も同梱）、`checker`、SPEC の状態・チェックリスト・変更履歴。前からの未確認：msi の実際のインストール、CI の実行
 ### 次の最初のアクション
-- 追加分4（エージェント向けの CLI `texed`）を、`SPEC.md` の「作る順番（追加分4）」の段階1から実装する。設計は承認済みで、コードはまだない
-- 決まった作業はない。push と `.architect/` の扱いは利用者の指示を待つ
+- `/code SPEC.md の続き` で始め、`cargo fmt --all` の後に `cargo clippy --workspace --all-targets -- -D warnings` と `cargo test -p te-core -p texed` を通し、未コミット分を段階3・4（ビルド）としてコミットしてから E6 へ進む
 
 ## 作業記録
 - 2026-12-24 下調べ、聞き取り、画面案の作成、仕様の承認まで完了した

@@ -7,10 +7,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
+use te_core::compile::Built;
+use te_core::desk::Desk;
 use te_core::elements::Kind;
 use te_core::gate::{self, Fault};
 use te_core::operations;
-use te_core::place::Paths;
+use te_core::place::{Machine, Paths};
 use te_core::session::{self, Failure, Session};
 use te_core::template::Library;
 
@@ -63,14 +65,15 @@ struct Args {
 const FLAGS: &[(&str, &[&str])] = &[
     ("map", &["--json"]),
     ("show", &["--json", "--tex"]),
-    ("do", &[]),
+    ("do", &["--build"]),
     ("check", &["-v"]),
     ("status", &[]),
     ("diff", &["--json"]),
     ("undo", &[]),
     ("reset", &[]),
     ("rebase", &[]),
-    ("commit", &[]),
+    ("commit", &["--build"]),
+    ("build", &["--main", "--log"]),
     ("help", &[]),
 ];
 
@@ -170,6 +173,9 @@ fn failure(stop: &Stop) -> (Value, u8) {
         Stop::Core(Failure::Busy) => {
             (one("busy", "ほかの texed が使っている。少し待ってからやり直す".into()), 3)
         }
+        Stop::Core(Failure::Build(fault)) => {
+            (json!({"ok": 0, "err": faults(std::slice::from_ref(fault))}), 4)
+        }
         Stop::Core(Failure::Io(error)) => (one("io", error.to_string()), 5),
     }
 }
@@ -199,7 +205,9 @@ fn run(args: &Args) -> Result<Answer> {
         Session::reset(&folder)?;
         return Ok(Answer::json(&json!({"ok": 1})));
     }
-    let library = Library::new(Paths::from_env().template_folders());
+    let paths = Paths::from_env();
+    let library = Library::new(paths.template_folders());
+    let machine = Machine::load(&paths);
     // 使い方の誤りは、文書を開く前に知らせる。
     let count = match (args.command.as_str(), args.names.as_slice()) {
         ("map", names) => {
@@ -243,14 +251,45 @@ fn run(args: &Args) -> Result<Answer> {
             if !done.warnings.is_empty() {
                 value["w"] = faults(&done.warnings);
             }
+            if args.has("--build") {
+                let (built, code) = match build(session, &machine) {
+                    Ok(built) => (view::built(&built.0, &built.1), if built.1.ok { 0 } else { 4 }),
+                    Err(stop) => failure(&stop),
+                };
+                // 組めなくても、編集は `temp` に残っている。
+                value["build"] = built;
+                return Ok(Answer { text: value.to_string(), code });
+            }
             Answer::json(&value)
         }
+        "build" => {
+            if args.has("--main") {
+                session.desk = Desk::open(&folder, &library).map_err(Failure::from)?;
+            }
+            let (desk, built) = build(session, &machine)?;
+            let mut value = view::built(&desk, &built);
+            if args.has("--log") {
+                value["log"] = built.log.to_string_lossy().into();
+            }
+            return Ok(Answer { text: value.to_string(), code: if built.ok { 0 } else { 4 } });
+        }
         "check" => {
-            let found = session.desk.check();
+            session.measure();
+            let mut found = session.desk.check();
+            found.extend(session.desk.measured.iter().cloned());
             let elements = session.elements();
             let (mut errors, mut warnings) = (Vec::new(), Vec::new());
-            for problem in &found {
-                let value = view::problem(&session, &elements, problem, args.has("-v"));
+            let fixes = operations::fixes(&session.desk, &found);
+            for (number, problem) in found.iter().enumerate() {
+                let mut value = view::problem(&session.desk, &elements, problem, args.has("-v"));
+                let own: serde_json::Map<String, Value> = fixes
+                    .iter()
+                    .filter(|(of, ..)| *of == number)
+                    .map(|(_, id, fix)| (id.clone(), fix.label.clone().into()))
+                    .collect();
+                if !own.is_empty() {
+                    value["fix"] = own.into();
+                }
                 if gate::stops(problem) { errors.push(value) } else { warnings.push(value) }
             }
             let mut value = json!({"ok": 1, "rev": elements.rev, "err": errors});
@@ -283,23 +322,51 @@ fn run(args: &Args) -> Result<Answer> {
             Answer::json(&json!({"ok": 1, "rev": rev, "steps": steps}))
         }
         _ => {
+            let mut pages = None;
+            if args.has("--build") || session.desk.project.settings.commit_build {
+                session.verify(&library)?;
+                let rev = session.elements().rev;
+                let (desk, built) = build(session, &machine)?;
+                if !built.ok {
+                    return Ok(Answer { text: view::built(&desk, &built).to_string(), code: 4 });
+                }
+                pages = built.pages;
+                session = Session::open(&folder, &library)?;
+                // 組んでいる間は、ほかの `texed` を待たせていない。
+                if session.elements().rev != rev {
+                    let fault = Fault::new("stale", "組んでいる間に temp が変わった。やり直す");
+                    return Err(Failure::Refused(vec![fault]).into());
+                }
+            }
             let files = session.commit(&library)?;
-            Answer::json(&json!({"ok": 1, "rev": session.elements().rev, "files": files}))
+            let mut value = json!({"ok": 1, "rev": session.elements().rev, "files": files});
+            if let Some(pages) = pages {
+                value["pages"] = pages.into();
+            }
+            Answer::json(&value)
         }
     };
     Ok(answer)
+}
+
+/// `temp` のロックを放してから組む。
+fn build(session: Session, machine: &Machine) -> Result<(Desk, Built)> {
+    let job = session.compile(machine).map_err(Failure::Build)?;
+    let desk = session.desk;
+    Ok((desk, job.run()?))
 }
 
 const GUIDE: &str = "\
 texed：TeX の文書を、行番号でなく ID で編集する。編集は temp にたまり、commit で正本に反映する
   map [種類…] [--in ID]  要素の一覧。種類は h p fig tab code eq flow list bib x ref
   show ID…               中身。見出しなら節の全部（--tex で表もソースのまま）
-  do [-f ファイル]       標準入力の JSON（操作1つか並び）を、まとめて検査して temp に書く
-  check [-v]             いまの問題
+  do [-f ファイル]       標準入力の JSON（操作1つか並び）を、まとめて検査して temp に書く。--build で組む
+  check [-v]             いまの問題と、直し方の ID
   status / diff          temp で変わった要素／変わった行
   undo [回数] / reset    do を戻す／temp を捨てる
   rebase                 正本が外で変わったとき、temp の操作をやり直す
-  commit                 正本に反映する
+  commit [--build]       正本に反映する（--build：組めたときだけ）
+  build [--main] [--log] temp（--main：正本）を組む。結果はエラー、はみ出し、ページ数
   -C フォルダ            文書の場所。省くと、今のフォルダから上へ探す
 場所：\"at\":\"after:ID\"・\"before:ID\"・\"in:見出しのID\"（節の終わり）・\"start\"・\"end\"
 共通：\"as\":\"x\" を付けると、後の操作で @x、本文で \\ref{@x} と書ける。\"if\":\"ハッシュ\" で中身を確かめる

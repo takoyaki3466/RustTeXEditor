@@ -1,6 +1,8 @@
 //! エージェントの操作。1回分をまとめて当て、対象の外を変えないことを確かめる。
 
 mod fields;
+mod float;
+mod source;
 mod text;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -14,9 +16,12 @@ use crate::elements::{self, Element, Elements, Kind};
 use crate::gate::{self, Cleaned, Edits, Fault};
 use crate::index::Span;
 use crate::insert::{self, Shape};
+use crate::project::RelationKind;
 use crate::symbols;
 
 pub use fields::Fields;
+pub use float::steps_of;
+pub use source::fixes;
 
 /// 操作の名前と、`help` に出す項目。
 pub const HELP: &[(&str, &str)] = &[
@@ -26,6 +31,15 @@ pub const HELP: &[(&str, &str)] = &[
     ("move", text::MOVE),
     ("del", text::DEL),
     ("list", text::LIST),
+    ("fig", float::FIG),
+    ("table", float::TABLE),
+    ("code", float::CODE),
+    ("flow", float::FLOW),
+    ("math", source::MATH),
+    ("url", source::URL),
+    ("bib", source::BIB),
+    ("cite", source::CITE),
+    ("fix", source::FIX),
 ];
 
 /// 本文が変わっても追い続ける範囲。
@@ -40,7 +54,7 @@ struct Track {
 #[derive(Default)]
 pub(crate) struct Change {
     pub edits: Edits,
-    /// 触れてよい範囲。
+    /// 対象のほかに触れてよい範囲。対象そのものと、入れる場所は書かなくてよい。
     pub scope: Vec<(String, Span)>,
     pub packages: BTreeSet<String>,
     pub unknown: BTreeSet<String>,
@@ -60,9 +74,15 @@ pub(crate) enum Outcome {
 }
 
 impl Change {
+    /// 対象の中の変更。
     fn edit(&mut self, file: &str, edit: Edit) {
-        self.scope.push((file.to_owned(), edit.range.clone()));
         self.edits.entry(file.to_owned()).or_default().push(edit);
+    }
+
+    /// 対象の外で、一緒に変えるもの。参照や、文書全体の設定など。
+    fn edit_outside(&mut self, file: &str, edit: Edit) {
+        self.scope.push((file.to_owned(), edit.range.clone()));
+        self.edit(file, edit);
     }
 
     /// 検査を通した文字を使う。要るパッケージも引き継ぐ。
@@ -196,6 +216,15 @@ impl Run<'_> {
             "move" => self.shift(&mut fields)?,
             "del" => self.delete(&mut fields)?,
             "list" => self.list(&mut fields)?,
+            "fig" => self.figure(&mut fields)?,
+            "table" => self.table(&mut fields)?,
+            "code" => self.code(&mut fields)?,
+            "flow" => self.flow(&mut fields)?,
+            "math" => self.math(&mut fields)?,
+            "url" => self.url(&mut fields)?,
+            "bib" => self.bib(&mut fields)?,
+            "cite" => self.cite(&mut fields)?,
+            "fix" => self.fix(&mut fields)?,
             _ => {
                 let names: Vec<&str> = HELP.iter().map(|(name, _)| *name).collect();
                 return Err(Fault::new("op", names.join(" ")).of(name));
@@ -206,7 +235,19 @@ impl Run<'_> {
 
     /// 編集を当てて、要素の範囲を追う。結果の範囲の番号を返す。
     fn apply(&mut self, change: Change) -> Result<usize, Fault> {
-        let Change { mut edits, scope, packages, unknown, result } = change;
+        let Change { mut edits, mut scope, packages, unknown, result } = change;
+        match &result {
+            Outcome::Kept(number) => {
+                let track = &self.tracks[*number];
+                scope.push((track.file.clone(), track.span.clone()));
+            }
+            Outcome::Made(file, at, _) => scope.push((file.clone(), *at..*at)),
+            Outcome::Moved(from, span, to, at, _) => {
+                scope.push((from.clone(), span.clone()));
+                scope.push((to.clone(), *at..*at));
+            }
+            Outcome::Gone => {}
+        }
         gate::scope(self.desk, &edits, &scope)?;
         let missing: Vec<String> = packages
             .into_iter()
@@ -426,17 +467,23 @@ impl Run<'_> {
         let project = &self.desk.project;
         let root = project.root().ok_or_else(|| Fault::new("root", "最初に読むファイルがない"))?;
         let parts = elements::split(project, root);
-        let mut own = parts.iter().filter(|element| {
+        let own = parts.iter().filter(|element| {
             element.kind != Kind::Work && {
                 let text = elements::source(project, element);
                 !text.starts_with("\\bibliography") && !text.starts_with("\\printbibliography")
             }
         });
+        // 分けたファイルを読み込む所も、本文の一部。
+        let inputs = project.relations_of(root).into_iter();
+        let inputs = inputs.filter(|relation| relation.kind == RelationKind::Tex);
+        let spans = own.map(|element| element.span.clone()).chain(inputs.map(|input| input.span));
         let file = root.to_owned();
-        let found = if end { own.next_back() } else { own.next() };
-        if let Some(element) = found {
-            let side = if end { Side::After } else { Side::Before };
-            let at = if end { element.span.end } else { element.span.start };
+        let at = if end {
+            spans.map(|span| span.end).max().map(|at| (at, Side::After))
+        } else {
+            spans.map(|span| span.start).min().map(|at| (at, Side::Before))
+        };
+        if let Some((at, side)) = at {
             return Ok(Spot { file, at, side });
         }
         let (document, index) = project
@@ -449,6 +496,21 @@ impl Run<'_> {
 
     /// `body` を、自分の行と空行を持つ形で入れる。
     fn place(&self, change: &mut Change, spot: &Spot, body: &str) -> Result<(), Fault> {
+        self.place_with(change, spot, body, false)
+    }
+
+    /// 前の文に続ける。別の行の数式の前に空行があると、余計にあく。
+    fn place_tight(&self, change: &mut Change, spot: &Spot, body: &str) -> Result<(), Fault> {
+        self.place_with(change, spot, body, true)
+    }
+
+    fn place_with(
+        &self,
+        change: &mut Change,
+        spot: &Spot,
+        body: &str,
+        tight: bool,
+    ) -> Result<(), Fault> {
         let project = &self.desk.project;
         let gone = || Fault::new("gone", "入れる場所がない");
         let (document, index) =
@@ -456,7 +518,7 @@ impl Run<'_> {
         let (text, newline) = (document.text(), document.newline());
         let body = body.trim_matches('\n').replace('\n', newline);
         let line = document.line_range(document.line_of(spot.at));
-        let double = format!("{newline}{newline}");
+        let double = if tight { newline.to_owned() } else { newline.repeat(2) };
         let (at, before, after) = match spot.side {
             Side::After | Side::Under => {
                 let rest = text[spot.at..line.end].trim();
@@ -473,7 +535,14 @@ impl Run<'_> {
                 } else {
                     newline
                 };
-                (at, lead, after)
+                // 行の終わりに注釈があれば、その次の行に入れる。注釈の後ろでは、一緒に消えてしまう。
+                match text[at..].strip_prefix(newline) {
+                    Some(_) if own && !rest.is_empty() => {
+                        let lead = lead.strip_prefix(newline).unwrap_or(lead);
+                        (at + newline.len(), lead.to_owned(), format!("{after}{newline}"))
+                    }
+                    _ => (at, lead.to_owned(), after.to_owned()),
+                }
             }
             Side::Before => {
                 let own = text[line.start..spot.at].trim().is_empty();
@@ -489,7 +558,7 @@ impl Run<'_> {
                     (true, true) => "",
                     (true, false) => newline,
                 };
-                (at, lead, double.as_str())
+                (at, lead.to_owned(), double.clone())
             }
         };
         insert::check(document, &index, at, Shape::Block)

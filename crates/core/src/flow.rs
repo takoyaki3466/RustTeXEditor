@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::index::Span;
 
 /// 図の先頭に置く印。
-const MARK: &str = "% RustTexEditor flow";
+pub(crate) const MARK: &str = "% RustTexEditor flow";
 /// 文字の大きさ（pt）と、1行の高さ。
 pub const FONT: f32 = 10.;
 const LINE: f32 = 4.6;

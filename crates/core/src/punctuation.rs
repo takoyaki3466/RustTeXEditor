@@ -318,6 +318,28 @@ pub fn convert_typed(text: &str, style: Punctuation) -> String {
     text.chars().map(|c| converted(c, style)).collect()
 }
 
+/// 文書で多く使っている形。まだどちらもなければ `None`。
+pub fn used(project: &Project) -> Option<Punctuation> {
+    let (mut comma, mut kuten) = (0, 0);
+    for path in project.reachable() {
+        let (Some(index), Some(document)) = (project.index(&path), project.document(&path)) else {
+            continue;
+        };
+        let text = document.text();
+        for found in survey(text, &index, project.syntax(), 0..text.len()).found {
+            match found.style {
+                Punctuation::Comma => comma += 1,
+                Punctuation::Kuten => kuten += 1,
+            }
+        }
+    }
+    match (comma, kuten) {
+        (0, 0) => None,
+        _ if comma >= kuten => Some(Punctuation::Comma),
+        _ => Some(Punctuation::Kuten),
+    }
+}
+
 pub(crate) fn diagnose<'a>(
     project: &Project,
     paths: &'a [String],

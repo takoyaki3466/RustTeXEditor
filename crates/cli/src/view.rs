@@ -1,10 +1,14 @@
 //! `map`・`show`・`diff` の短い文字の形。
 
 use serde_json::{Value, json};
-use te_core::diagnostics::Diagnostic;
+use te_core::compile::{self, Built};
+use te_core::desk::Desk;
+use te_core::diagnostics::{Diagnostic, Origin};
 use te_core::document::Side;
 use te_core::elements::{self, Element, Elements, Kind};
+use te_core::explain;
 use te_core::gate::{self, Fault};
+use te_core::operations;
 use te_core::rules::Severity;
 use te_core::session::{Failure, Session};
 use te_core::table;
@@ -193,18 +197,28 @@ pub fn show(session: &Session, args: &Args) -> Result<Answer> {
         if element.label.is_some() {
             head += &format!(" #{}", hash(element));
         }
-        let grid = if args.has("--tex") { None } else { grid(session, element) };
+        let grid = match element.kind {
+            _ if args.has("--tex") => None,
+            Kind::Table => grid(session, element),
+            Kind::Flow => flow(session, element),
+            _ => None,
+        };
         let source = || elements::source(project, element).replace("\r\n", "\n");
         parts.push(format!("{head}\n{}", grid.unwrap_or_else(source)));
     }
     Ok(Answer::text(parts.join("\n")))
 }
 
+/// フローチャートの、`flow` に渡せる形の手順。
+fn flow(session: &Session, element: &Element) -> Option<String> {
+    let project = &session.desk.project;
+    let steps = operations::steps_of(elements::source(project, element))?;
+    let lines: Vec<String> = steps.as_array()?.iter().map(Value::to_string).collect();
+    Some(format!("{}\n{}", elements::title(project, element, usize::MAX), lines.join("\n")))
+}
+
 /// 表の、行ごとの形。直せない表は、ソースのまま出す。
 fn grid(session: &Session, element: &Element) -> Option<String> {
-    if element.kind != Kind::Table {
-        return None;
-    }
     let project = &session.desk.project;
     let index = project.index(&element.file)?;
     let text = project.document(&element.file)?.text();
@@ -242,8 +256,17 @@ fn grid(session: &Session, element: &Element) -> Option<String> {
     Some(out)
 }
 
-pub fn problem(session: &Session, all: &Elements, problem: &Diagnostic, long: bool) -> Value {
-    let mut value = json!({"code": problem.rule, "hint": problem.message});
+pub fn problem(desk: &Desk, all: &Elements, problem: &Diagnostic, long: bool) -> Value {
+    let more = match problem.origin {
+        Origin::Compile(_) => match explain::explain(&problem.detail) {
+            Some(found) => found.hint.to_owned(),
+            // 訳のないものは、TeX の文をそのまま渡す。
+            None => problem.detail.lines().next().unwrap_or("").chars().take(120).collect(),
+        },
+        _ => String::new(),
+    };
+    let hint = [problem.message.as_str(), &more].join(if more.is_empty() { "" } else { "。" });
+    let mut value = json!({"code": problem.rule, "hint": hint});
     let place = problem.file.as_deref().zip(problem.span.as_ref());
     let element = place.and_then(|(file, span)| {
         all.list.iter().find(|element| {
@@ -258,9 +281,37 @@ pub fn problem(session: &Session, all: &Elements, problem: &Diagnostic, long: bo
     if long {
         value["file"] = problem.file.clone().into();
         value["detail"] = problem.detail.clone().into();
-        let text = place
-            .and_then(|(file, span)| session.desk.project.document(file)?.text().get(span.clone()));
+        let text =
+            place.and_then(|(file, span)| desk.project.document(file)?.text().get(span.clone()));
         value["at"] = text.map(|text| text.chars().take(80).collect::<String>()).into();
+    }
+    value
+}
+
+/// 一度に返す問題の数。
+const MANY: usize = 20;
+
+pub fn built(desk: &Desk, built: &Built) -> Value {
+    let (found, _) = compile::problems(desk, &built.log);
+    let all = Elements::read(&desk.project);
+    let (errors, warnings): (Vec<_>, Vec<_>) =
+        found.iter().partition(|problem| problem.severity == Severity::Error);
+    let list = |list: &[&Diagnostic]| -> Value {
+        list.iter().take(MANY).map(|found| problem(desk, &all, found, false)).collect()
+    };
+    let mut value = json!({"ok": u8::from(built.ok)});
+    if let Some(pages) = built.pages {
+        value["pages"] = pages.into();
+    }
+    if !errors.is_empty() || !built.ok {
+        value["err"] = list(&errors);
+    }
+    if !warnings.is_empty() {
+        value["w"] = list(&warnings);
+    }
+    let more = errors.len().saturating_sub(MANY) + warnings.len().saturating_sub(MANY);
+    if more > 0 {
+        value["more"] = more.into();
     }
     value
 }

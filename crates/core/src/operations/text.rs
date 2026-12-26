@@ -246,7 +246,7 @@ impl Run<'_> {
                 let start = heading.span.start + 1;
                 let command = self.command_for(new)?;
                 let edit = Edit::new(start..start + heading.command.len(), command);
-                change.edit(&element.file, edit);
+                change.edit_outside(&element.file, edit);
             }
         }
         if let Some(label) = label {
@@ -271,15 +271,7 @@ impl Run<'_> {
             change.edit(&element.file, Edit::insert(at, format!("\\label{{{label}}}")));
             return Ok(());
         };
-        let project = &self.desk.project;
-        for path in project.reachable() {
-            let Some(index) = project.index(&path) else { continue };
-            for named in index.labels.iter().chain(&index.references) {
-                if named.name == *old {
-                    change.edit(&path, Edit::new(named.name_span.clone(), label.clone()));
-                }
-            }
-        }
+        self.rename(change, old, &label, None);
         Ok(())
     }
 
@@ -361,7 +353,7 @@ impl Run<'_> {
         let inserted = change.edits.get(&element.file).and_then(|edits| edits.first());
         let touching = inserted
             .is_some_and(|edit| gone.start < edit.range.start && edit.range.start < gone.end);
-        change.edit(&element.file, Edit::new(if touching { span } else { gone }, ""));
+        change.edit_outside(&element.file, Edit::new(if touching { span } else { gone }, ""));
         Ok(change)
     }
 
@@ -376,7 +368,7 @@ impl Run<'_> {
         }
         let mut change = Change::default();
         let gone = self.removal(&element.file, &span);
-        change.edit(&element.file, Edit::new(gone, ""));
+        change.edit_outside(&element.file, Edit::new(gone, ""));
         Ok(change)
     }
 

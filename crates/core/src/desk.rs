@@ -1,5 +1,6 @@
 //! 画面なしで開いた文書。テンプレートの規則と、文書のようすを一緒に持つ。
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -10,6 +11,7 @@ use crate::engine;
 use crate::fixes::Context;
 use crate::place;
 use crate::project::Project;
+use crate::punctuation;
 use crate::rules::{Facts, Profile, Punctuation};
 use crate::template::{Library, Package};
 
@@ -18,8 +20,14 @@ pub struct Desk {
     pub package: Option<Package>,
     pub profile: Profile,
     pub facts: Facts,
+    /// いまの本文を組んだ記録からわかった問題。まだ組んでいなければ空。
+    pub measured: Vec<Diagnostic>,
+    /// 組んだ記録からわかった、本文の広さ。
+    pub area: Option<chart::Area>,
     /// テンプレートの原本の本文。変更禁止の部分と比べる。
     originals: BTreeMap<String, String>,
+    /// 文書で多く使っている句読点。
+    used: OnceCell<Option<Punctuation>>,
 }
 
 impl Desk {
@@ -39,7 +47,16 @@ impl Desk {
                 }
             }
         }
-        let mut desk = Self { project, package, profile, facts: Facts::default(), originals };
+        let mut desk = Self {
+            project,
+            package,
+            profile,
+            facts: Facts::default(),
+            measured: Vec::new(),
+            area: None,
+            originals,
+            used: OnceCell::new(),
+        };
         desk.refresh();
         desk
     }
@@ -60,7 +77,7 @@ impl Desk {
             profile: &self.profile,
             facts: &self.facts,
             original: &original,
-            area: None,
+            area: self.area,
         })
     }
 
@@ -84,7 +101,11 @@ impl Desk {
 
     pub fn punctuation(&self) -> Option<Punctuation> {
         let chosen = self.project.settings.punctuation.as_deref();
-        place::punctuation(&self.profile, &self.facts, chosen)
+        place::punctuation(&self.profile, &self.facts, chosen).or_else(|| {
+            // どちらかにそろえることだけを決めたテンプレートでは、文書に合わせる。
+            self.profile.punctuation(&self.facts)?;
+            *self.used.get_or_init(|| punctuation::used(&self.project))
+        })
     }
 
     /// どのファイルにもあるラベル。

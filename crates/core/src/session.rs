@@ -12,12 +12,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::compile::{self, Compile};
 use crate::desk::Desk;
 use crate::diagnostics::Diagnostic;
 use crate::document::{Hunk, hunks};
 use crate::elements::{self, Elements};
 use crate::gate::{self, Fault};
 use crate::operations::{self, Done};
+use crate::place::Machine;
 use crate::project::{DATA, Project, digest, hex, write_whole};
 use crate::template::Library;
 
@@ -38,6 +40,8 @@ pub enum Failure {
     Conflict(Vec<String>),
     /// ほかの `texed` が使っている。
     Busy,
+    /// 組めない。
+    Build(Fault),
     Io(io::Error),
 }
 
@@ -133,14 +137,13 @@ fn real(folder: &Path) -> io::Result<()> {
     }
 }
 
-fn lock(folder: &Path) -> Result<File, Failure> {
-    let file =
-        File::options().create(true).truncate(false).write(true).open(folder.join("lock"))?;
+pub(crate) fn lock(path: &Path, patience: Duration) -> Result<File, Failure> {
+    let file = File::options().create(true).truncate(false).write(true).open(path)?;
     let start = Instant::now();
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
-            Err(TryLockError::WouldBlock) if start.elapsed() < PATIENCE => {
+            Err(TryLockError::WouldBlock) if start.elapsed() < patience => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(TryLockError::WouldBlock) => return Err(Failure::Busy),
@@ -240,6 +243,19 @@ impl Session {
         Ok(Self { desk: Desk::new(opened, library), folder, state, conflicts, _lock: lock })
     }
 
+    /// いまの本文を組む準備。組むのは時間がかかるので、`temp` のロックを放してから始める。
+    pub fn compile(&self, machine: &Machine) -> Result<Compile, Fault> {
+        Compile::new(&self.desk, &self.folder, machine)
+    }
+
+    /// いまの本文を前に組んでいれば、その記録からわかった問題を使えるようにする。
+    pub fn measure(&mut self) {
+        if let Some((found, area)) = compile::last(&self.desk, &self.folder) {
+            self.desk.measured = found;
+            self.desk.area = area;
+        }
+    }
+
     /// 作業用のフォルダを用意して、ほかの `texed` を待つ。
     fn start(project: &Path) -> Result<(PathBuf, PathBuf, Option<File>), Failure> {
         let project = crate::project::plain(&project.canonicalize()?);
@@ -249,7 +265,7 @@ impl Session {
         let folder = project.join(DATA).join(TEMP);
         real(&project.join(DATA))?;
         real(&folder)?;
-        let lock = lock(&folder)?;
+        let lock = lock(&folder.join("lock"), PATIENCE)?;
         recover(&project, &folder)?;
         Ok((project, folder, Some(lock)))
     }
@@ -305,6 +321,9 @@ impl Session {
         text: &str,
         moved: &BTreeMap<String, String>,
     ) -> Result<(Step, Done), Failure> {
+        if ops.iter().any(|op| op.get("op").and_then(Value::as_str) == Some("fix")) {
+            self.measure();
+        }
         let before = self.desk.check();
         let bytes = |desk: &Desk, path: &str| -> Result<Vec<u8>, Failure> {
             let document = desk.project.document(path);

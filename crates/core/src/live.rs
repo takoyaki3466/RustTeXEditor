@@ -50,16 +50,30 @@ pub fn copy(
     root: &str,
     texts: &BTreeMap<String, Vec<u8>>,
 ) -> Result<PathBuf, CopyError> {
-    copy_within(project, root, texts, LIMIT)
+    copy_within(project, &folder(project), root, texts, LIMIT)
+}
+
+/// 写す先を選ぶ。画面の写しと分けて、同時に組めるようにする。`live` は作業用のフォルダの中に限る。
+pub fn copy_to(
+    project: &Path,
+    live: &Path,
+    root: &str,
+    texts: &BTreeMap<String, Vec<u8>>,
+) -> Result<PathBuf, CopyError> {
+    if !live.starts_with(project.join(DATA)) {
+        return Err(io::Error::other("作業用のフォルダの外には写せません").into());
+    }
+    copy_within(project, live, root, texts, LIMIT)
 }
 
 fn copy_within(
     project: &Path,
+    live: &Path,
     root: &str,
     texts: &BTreeMap<String, Vec<u8>>,
     limit: u64,
 ) -> Result<PathBuf, CopyError> {
-    let live = folder(project);
+    let live = live.to_owned();
     // 外を指すリンクに置き換えられていたら、その先を書き換えてしまう。
     for folder in [project.join(DATA), live.clone()] {
         if fs::symlink_metadata(&folder).is_ok_and(|data| !data.is_dir()) {
@@ -204,7 +218,7 @@ mod tests {
     fn stops_at_the_limit_and_stays_inside() {
         let folder = Folder::new(&[("main.tex", b"0123456789"), ("keep.txt", b"k")]);
         let path = &folder.0;
-        let result = copy_within(path, "main.tex", &BTreeMap::new(), 5);
+        let result = copy_within(path, &super::folder(path), "main.tex", &BTreeMap::new(), 5);
         assert!(matches!(result, Err(CopyError::TooLarge)));
         assert!(!super::folder(path).exists());
         let live = copy(path, "main.tex", &BTreeMap::new()).unwrap();

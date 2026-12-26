@@ -4,6 +4,7 @@ pub mod bibliography;
 pub mod chart;
 pub mod code;
 pub mod compare;
+pub mod compile;
 pub mod complete;
 pub mod create;
 pub mod desk;

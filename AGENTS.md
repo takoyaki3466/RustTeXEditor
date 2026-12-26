@@ -1,8 +1,8 @@
 # Project Map & Operating Rules
 
 ## Directory Map
-- `SPEC.md` : 仕様書（承認済み・実装済み。「追加分」は追加要件書01 と P2、「追加分3」は追加要件書02 の設計）
-- `追加要件書01.md`・`追加要件書02.md` : 追加要件の原文
+- `SPEC.md` : 仕様書（承認済み・実装済み。「追加分」は追加要件書01 と P2、「追加分3」は追加要件書02、「追加分4」は `cli.md` の設計）
+- `追加要件書01.md`・`追加要件書02.md`・`cli.md` : 追加要件の原文（`cli.md` はエージェント向けの CLI）
 - `crates/core` : 解析・編集・検査・テンプレート・TeX の実行（画面なし）。`tests/templates.rs` は手元の原本が要る
 - `crates/app` : 画面。`src/model.rs` が状態、`src/views/` が各画面。`tests/ui.rs` は実際の窓での通し確認（`TE_SHOTS=<フォルダ>` で画像を残す）
 - `templates/` : 同梱の決まり。中身を変えると承認が外れるので、`crates/core/examples/pack.rs` で検証と承認をやり直す
