@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::time::Duration;
 
 use similar::{ChangeTag, TextDiff};
 
@@ -329,6 +330,20 @@ impl Document {
         false
     }
 
+    /// ほかのアプリが保存した内容に合わせる。違う行だけを変え、1回の取り消しで前に戻せる。
+    /// `at` のあった行に合わせて動かした位置を返す。
+    pub fn reload(&mut self, text: &str, encoding: Encoding, at: usize) -> usize {
+        let edits = line_edits(&self.text, text);
+        let at = carry(&self.text, &edits, at);
+        // 範囲は、いまの本文の行から作っている。
+        let applied = self.apply(edits, "ほかのアプリの変更");
+        debug_assert!(applied.is_ok() && self.text == text);
+        self.encoding = encoding;
+        self.newline = encoding::newline_of(text);
+        self.mark_saved();
+        self.text.floor_char_boundary(at)
+    }
+
     pub fn undo_label(&self) -> Option<&str> {
         self.undo.last().map(|change| change.label.as_str())
     }
@@ -428,6 +443,12 @@ impl Document {
 
     /// 編集後の本文と差分を作る。`target` の外が変わるなら断る。元の文書は変えない。
     pub fn preview(&self, edits: &[Edit], target: Range<usize>) -> Result<Preview, EditError> {
+        let text = self.trial(edits, target)?;
+        Ok(Preview { hunks: hunks(&self.text, &text), text })
+    }
+
+    /// 編集後の本文。`target` の外が変わるなら断る。
+    pub(crate) fn trial(&self, edits: &[Edit], target: Range<usize>) -> Result<String, EditError> {
         let mut sorted = edits.to_vec();
         sorted.sort_by_key(|edit| (edit.range.start, edit.range.end));
         check(&self.text, &sorted)?;
@@ -464,7 +485,7 @@ impl Document {
         if self.kinds_in(rest.clone()) != after.kinds_in(moved..moved + rest.len()) {
             return Err(EditError::ChangesSurroundings { line });
         }
-        Ok(Preview { hunks: hunks(&self.text, &after.text), text: after.text })
+        Ok(after.text)
     }
 
     /// 範囲の中の字句の種類。範囲の端で切れるものは、中にある分だけを数える。
@@ -520,6 +541,54 @@ pub enum Side {
     Added,
 }
 
+/// `old` を `new` にする、行ごとの置き換え。
+fn line_edits(old: &str, new: &str) -> Vec<Edit> {
+    // 大きく変わった文書でも、画面を止めない。
+    let diff = TextDiff::configure().timeout(Duration::from_millis(200)).diff_lines(old, new);
+    let (mut edits, mut at) = (Vec::new(), 0);
+    let mut open: Option<Edit> = None;
+    for change in diff.iter_all_changes() {
+        if change.tag() == ChangeTag::Equal {
+            edits.extend(open.take());
+            at += change.value().len();
+            continue;
+        }
+        let edit = open.get_or_insert_with(|| Edit::insert(at, ""));
+        if change.tag() == ChangeTag::Delete {
+            at += change.value().len();
+            edit.range.end = at;
+        } else {
+            edit.text.push_str(change.value());
+        }
+    }
+    edits.extend(open);
+    edits
+}
+
+/// 編集の後の、`at` のあった行の位置。その行が変わったら、近い行の同じ桁にする。
+fn carry(text: &str, edits: &[Edit], at: usize) -> usize {
+    let mut moved = 0;
+    for edit in edits {
+        let Range { start, end } = edit.range;
+        if end > at {
+            if start > at {
+                break;
+            }
+            let before = &text[start..at];
+            let line = before.matches('\n').count();
+            let column = before.rsplit('\n').next().unwrap_or("").chars().count();
+            let lines: Vec<&str> = edit.text.split_inclusive('\n').collect();
+            let line = line.min(lines.len().saturating_sub(1));
+            let above: usize = lines[..line].iter().map(|line| line.len()).sum();
+            let own = lines.get(line).map_or("", |line| line.trim_end_matches(['\r', '\n']));
+            let column = own.char_indices().nth(column).map_or(own.len(), |(at, _)| at);
+            return (start as isize + moved) as usize + above + column;
+        }
+        moved += edit.text.len() as isize - (end - start) as isize;
+    }
+    at.saturating_add_signed(moved)
+}
+
 pub fn hunks(old: &str, new: &str) -> Vec<Hunk> {
     let diff = TextDiff::from_lines(old, new);
     diff.grouped_ops(1)
@@ -553,6 +622,44 @@ mod tests {
         for line in 0..fresh.line_count() {
             assert_eq!(document.tokens(line), fresh.tokens(line), "{line}");
         }
+    }
+
+    #[test]
+    fn reloading_keeps_the_line_and_the_history() {
+        let old = "一\n二\nここを見る\n四\n";
+        let mut document = Document::from_text(old);
+        document.apply(vec![Edit::insert(0, "零\n")], "x").unwrap();
+        document.mark_saved();
+        let text = document.text().to_owned();
+        let at = text.find("見る").unwrap();
+        let revision = document.revision();
+        // 前の行が増え、後ろの行が消えても、同じ文字の所にいる。
+        let new = "零\n足した行\n一\n二\nここを見る\n";
+        let moved = document.reload(new, Encoding::Utf8, at);
+        assert_eq!(&document.text()[moved..], "見る\n");
+        assert_eq!(document.text(), new);
+        assert!(!document.is_modified() && document.revision() != revision);
+        same_as_fresh(&document);
+        // その行が変わったら、同じ桁。
+        let moved =
+            document.reload(&new.replace("ここを見る", "そこを読む"), Encoding::Utf8, moved);
+        assert_eq!(&document.text()[moved..], "読む\n");
+        // 消えたら、近い所。短くなっても、範囲を出ない。
+        let kept = document.reload("零", Encoding::Utf8, moved);
+        assert!(document.text().is_char_boundary(kept));
+        document.reload("", Encoding::Utf8, kept);
+        for _ in 0..4 {
+            document.undo().unwrap();
+        }
+        assert_eq!(document.text(), text);
+        assert!(document.is_modified());
+        // 同じ内容なら、何も残さない。
+        let revision = document.revision();
+        assert_eq!(document.reload(&text, Encoding::Utf8, at), at);
+        assert_eq!(document.revision(), revision);
+        // 改行の種類だけの違いも合わせる。
+        document.reload(&text.replace('\n', "\r\n"), Encoding::Utf8, 0);
+        assert_eq!(document.newline(), "\r\n");
     }
 
     #[test]

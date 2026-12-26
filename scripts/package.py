@@ -19,7 +19,9 @@ from PIL import Image
 root = Path(__file__).resolve().parent.parent
 version = tomllib.loads((root / "Cargo.toml").read_text("utf-8"))["workspace"]["package"]["version"]
 exe = root / "target/release/RustTexEditor.exe"
-if not exe.exists():
+cli = root / "target/release/texed.exe"
+extra = ((root / "docs/CLI.md", "CLI.md"), (root / "agents/texed/SKILL.md", "agents/texed/SKILL.md"))
+if not (exe.exists() and cli.exists()):
     sys.exit("先に cargo build --release --locked を実行してください")
 wix = Path(os.environ.get("WIX", r"C:\Program Files (x86)\WiX Toolset v3.14")) / "bin"
 work, dist = root / "target/installer", root / "target/dist"
@@ -76,7 +78,7 @@ def fragment() -> str:
 name = f"RustTexEditor-{version}-x64"
 package, installer = dist / f"{name}.zip", dist / f"{name}.msi"
 with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-    for path, inside in ((exe, exe.name), (root / "LICENSE", "LICENSE.txt"),
+    for path, inside in ((exe, exe.name), (cli, cli.name), *extra, (root / "LICENSE", "LICENSE.txt"),
                          (root / "THIRD-PARTY.md", "THIRD-PARTY.md")):
         archive.write(path, f"RustTexEditor/{inside}")
     for path in templates:

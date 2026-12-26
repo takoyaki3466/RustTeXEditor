@@ -136,6 +136,8 @@ pub struct Done {
     pub warnings: Vec<Fault>,
     /// 変わった ID。前と後。
     pub moved: Vec<(String, String)>,
+    /// 当てた後の、文書全体の版。
+    pub rev: String,
 }
 
 /// JSON の操作。1つでも、並びでもよい。
@@ -150,14 +152,14 @@ pub fn parse(text: &str) -> Result<Vec<Value>, String> {
 }
 
 /// 操作を順に当てる。1つでも通らなければ、理由をまとめて返す。`desk` は途中の状態になる。
-/// `before` は、当てる前の問題。
+/// `start` と `before` は、当てる前の要素と問題。
 pub fn run(
     desk: &mut Desk,
     ops: &[Value],
+    start: Elements,
     before: &[Diagnostic],
     moved: &BTreeMap<String, String>,
 ) -> Result<Done, Vec<Fault>> {
-    let start = Elements::read(&desk.project);
     let mut run = Run {
         tracks: Vec::with_capacity(start.list.len()),
         ids: HashMap::with_capacity(start.list.len()),
@@ -610,14 +612,13 @@ impl Run<'_> {
                 faults.push(Fault::new("encoding", hint).of(path));
             }
         }
-        let now = Elements::read(&desk.project);
+        let (now, after) = desk.survey();
         let id_at = |file: &str, at: usize| {
             let inside = |e: &&Element| {
                 e.file == file && e.span.start <= at && at < e.span.end.max(e.span.start + 1)
             };
             now.list.iter().find(inside).map(|element| element.id.clone())
         };
-        let after = desk.check();
         let mut warnings = Vec::new();
         for found in gate::added(before, &after) {
             let place = found.file.as_deref().zip(found.span.as_ref());
@@ -682,7 +683,8 @@ impl Run<'_> {
                 Some((element.id.clone(), (*id).clone()))
             })
             .collect();
-        Ok(Done { new, packages: self.added.into_iter().collect(), warnings, moved })
+        let packages = self.added.into_iter().collect();
+        Ok(Done { new, packages, warnings, moved, rev: now.rev })
     }
 }
 

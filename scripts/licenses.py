@@ -50,7 +50,7 @@ for package in sorted((packages[i] for i in used), key=lambda p: (p["name"], p["
 
 parts = [
     "# 第三者のソフトウェア\n",
-    "`RustTexEditor.exe` に含まれるものの一覧です。`scripts/licenses.py` が生成します。\n",
+    "`RustTexEditor.exe` と `texed.exe` に含まれるものの一覧です。`scripts/licenses.py` が生成します。\n",
     "`vendor/` の gpui と gpui_renderer_d3d11 は、変更を加えたものです（`vendor/README.md`）。\n",
     "| 名前 | 版 | ライセンス |\n|---|---|---|",
     "\n".join(rows) + "\n",

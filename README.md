@@ -21,6 +21,8 @@ Windows 11 用の、日本語のレポートを書くための TeX エディタ�
 - **PDF の比較**：変更の前や最後に出力した PDF と並べ、見た目の違う所に色を付けます
 - **テンプレート**：大学などの配布物を取り込み、余白の変更禁止や図題の位置などの決まりを確かめます。年度の違う版を比べて決まりを引き継いだり、共通の決まりをまとめたりできます
 - **文字コード**：UTF-8、Shift_JIS、EUC-JP、ISO-2022-JP を、元の改行と文字コードのまま保存します
+- **ほかのアプリとの行き来**：開いている文書をほかのアプリが変えたら、自動で読み直して PDF も更新します
+- **エージェント向けの CLI**：AI エージェントが、文書を壊さずに少ないやりとりで編集できる `texed` が付きます
 
 ![図とコードを入れる画面](docs/table.png)
 
@@ -55,6 +57,14 @@ Windows 11 用の、日本語のレポートを書くための TeX エディタ�
 - TeX から外部プログラムを動かす機能（shell escape）は、初めは切ってあります
 - 設定は `%APPDATA%\RustTexEditor\`、文書ごとの設定と変更の記録は文書のフォルダの `.texeditor\` にあります
 
+### エージェントに編集を任せる
+
+`texed.exe` は、Claude Code などのエージェントが `.tex` の代わりに使う編集の入口です。編集は一時領域で検査し、通ったものだけを反映します。反映した編集は、画面の「変更の記録」からも戻せます。
+
+- PATH は変えません。使うときは、`texed.exe` のあるフォルダ（msi なら `%LOCALAPPDATA%\Programs\RustTexEditor`）を PATH に加えます
+- 使い方は [docs/CLI.md](docs/CLI.md) にあります。`AGENTS.md` に貼る例もここにあります
+- Claude Code では、同梱の `agents/texed` フォルダを `~/.claude/skills/` に写すと、スキルとして使えます
+
 ### 同梱のテンプレート
 
 決まりだけを同梱しています。大学の配布物は含みません。手元の zip を選ぶと、同じ内容かを確かめてから文書を作れます。
@@ -68,8 +78,9 @@ Windows 11 用の、日本語のレポートを書くための TeX エディタ�
 | 4,903行の文書の調べ直し | 7〜9 ms（3回） |
 | PDF を表示して待機中の専有メモリ | 70 MB |
 | 待機中の CPU（PC 全体に対する割合） | 0.15% |
+| 4,999行の文書での `texed map` / `do`（起動から終了まで） | 58〜104 ms / 104〜129 ms（21回の中央値を4回）。うち exe の起動だけで 62〜76 ms |
 
-`scripts/startup.py` と `scripts/measure.py` で測り直せます。値は環境によって変わります。
+`scripts/startup.py`・`scripts/measure.py`・`scripts/bench_cli.py` で測り直せます。値は環境によって変わります。
 
 ## 作り方
 
@@ -84,6 +95,7 @@ cargo build --release
 ```powershell
 cargo test --workspace --lib
 cargo test -p te-core --test templates
+cargo test -p texed
 cargo test -p tex-editor --test ui
 cargo clippy --workspace --all-targets -- -D warnings
 ```
@@ -94,6 +106,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 |---|---|
 | `crates/core` | 解析、編集、検査、テンプレート、TeX の実行（画面なし） |
 | `crates/app` | 画面 |
+| `crates/cli`・`agents` | エージェント向けの CLI `texed` と、そのスキル |
 | `templates` | 同梱するテンプレートの決まり |
 | `vendor` | ガラスの描画を足した GPUI（[変更点](vendor/README.md)） |
 | `scripts`・`installer` | 計測、画面写真、ライセンス一覧、zip と msi の作成 |

@@ -12,7 +12,7 @@ use te_core::diagnostics::{self, Diagnostic, Origin};
 use te_core::engine::{self, Job, Outcome, Recipe, Toolchain};
 use te_core::live::{self, CopyError};
 use te_core::output::{self, Made};
-use te_core::project::DATA;
+use te_core::project::{DATA, Outside, Stamps};
 use te_core::rules::Severity;
 use te_core::synctex::Sync;
 use te_core::texlog;
@@ -82,6 +82,11 @@ pub(crate) struct Live {
     pub(crate) blocked: Option<String>,
     too_large: bool,
     watch: Option<Task<()>>,
+    /// 本文の、外での変更を見ている。
+    pub(crate) look: Option<Task<()>>,
+    pub(crate) seen: Stamps,
+    /// もう知らせた、外での変更。
+    pub(crate) told: Vec<Outside>,
 }
 
 /// 出力の進みぐあい。
@@ -212,7 +217,9 @@ impl Model {
 
     /// 文書やエンジンを替えたので、できなかった理由を忘れる。
     pub(crate) fn unblock(&mut self) {
-        self.live = Live { watch: self.live.watch.take(), ..Live::default() };
+        let old = std::mem::take(&mut self.live);
+        let Live { watch, look, seen, told, .. } = old;
+        self.live = Live { watch, look, seen, told, ..Live::default() };
     }
 
     pub fn set_live(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -513,7 +520,7 @@ impl Model {
         self.export = Export::Idle;
     }
 
-    /// 画像やコードが外で変わったら、組み直す。
+    /// 画像やコードが外で変わったら、組み直す。本文も見る。
     pub(crate) fn watch(&mut self, cx: &mut Context<Self>) {
         let Some(project) = &self.project else { return };
         let folder = project.folder.clone();
@@ -521,6 +528,9 @@ impl Model {
         self.live.watch = Some(cx.spawn(async move |this, cx| {
             let mut known = None;
             loop {
+                if this.update(cx, |this, cx| this.look(cx)).is_err() {
+                    return;
+                }
                 let (folder, root) = (folder.clone(), root.clone());
                 let start = Instant::now();
                 let now =

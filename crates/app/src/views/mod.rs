@@ -194,7 +194,7 @@ pub struct Root {
     sliding: bool,
     /// 次に描くとき、入力をここへ移す。前の入力欄が消えても、キー操作が届くように。
     refocus: Option<FocusHandle>,
-    _model: [Subscription; 5],
+    _model: [Subscription; 6],
 }
 
 impl Root {
@@ -277,6 +277,12 @@ impl Root {
                 window.set_window_title(&format!("{name} - {NAME}"));
             }
         });
+        // ほかのアプリで直して戻ったとき、すぐに見えるようにする。
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.model.update(cx, |model, cx| model.look(cx));
+            }
+        });
         let leaving = model.clone();
         let root = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -328,7 +334,7 @@ impl Root {
             pasted: None,
             sliding: false,
             refocus: None,
-            _model: [changes, events, typed, pasted, images],
+            _model: [changes, events, typed, pasted, images, activation],
         }
     }
 

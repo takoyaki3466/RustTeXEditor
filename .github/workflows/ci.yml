@@ -40,6 +40,9 @@ jobs:
           name: RustTexEditor
           path: |
             target/release/RustTexEditor.exe
+            target/release/texed.exe
+            docs/CLI.md
+            agents
             LICENSE
             THIRD-PARTY.md
             templates

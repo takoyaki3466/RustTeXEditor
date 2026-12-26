@@ -1,6 +1,6 @@
 # 第三者のソフトウェア
 
-`RustTexEditor.exe` に含まれるものの一覧です。`scripts/licenses.py` が生成します。
+`RustTexEditor.exe` と `texed.exe` に含まれるものの一覧です。`scripts/licenses.py` が生成します。
 
 `vendor/` の gpui と gpui_renderer_d3d11 は、変更を加えたものです（`vendor/README.md`）。
 

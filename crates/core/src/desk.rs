@@ -1,12 +1,13 @@
 //! 画面なしで開いた文書。テンプレートの規則と、文書のようすを一緒に持つ。
 
-use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::chart;
 use crate::diagnostics::{self, Diagnostic};
+use crate::elements::Elements;
 use crate::engine;
 use crate::fixes::Context;
 use crate::place;
@@ -27,7 +28,7 @@ pub struct Desk {
     /// テンプレートの原本の本文。変更禁止の部分と比べる。
     originals: BTreeMap<String, String>,
     /// 文書で多く使っている句読点。
-    used: OnceCell<Option<Punctuation>>,
+    used: OnceLock<Option<Punctuation>>,
 }
 
 impl Desk {
@@ -55,7 +56,7 @@ impl Desk {
             measured: Vec::new(),
             area: None,
             originals,
-            used: OnceCell::new(),
+            used: OnceLock::new(),
         };
         desk.refresh();
         desk
@@ -87,6 +88,16 @@ impl Desk {
         found.extend(chart::check(&self.project, None));
         found.extend(self.with_rules(|rules| rules.check_protected()));
         found
+    }
+
+    /// 要素の一覧と、いまの問題。長い文書では、どちらも時間がかかるので同時に調べる。
+    pub fn survey(&self) -> (Elements, Vec<Diagnostic>) {
+        std::thread::scope(|scope| {
+            let found = scope.spawn(|| self.check());
+            let elements = Elements::read(&self.project);
+            let found = found.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (elements, found)
+        })
     }
 
     /// 使うエンジン。文書の設定、テンプレート、ソースからの推定の順。

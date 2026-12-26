@@ -3,7 +3,7 @@
 mod view;
 
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
@@ -59,13 +59,15 @@ struct Args {
     names: Vec<String>,
     file: Option<PathBuf>,
     within: Option<String>,
+    /// この文字を含む要素だけにする。
+    find: Option<String>,
     flags: Vec<String>,
 }
 
 const FLAGS: &[(&str, &[&str])] = &[
     ("map", &["--json"]),
     ("show", &["--json", "--tex"]),
-    ("do", &["--build"]),
+    ("do", &["--build", "--commit"]),
     ("check", &["-v"]),
     ("status", &[]),
     ("diff", &["--json"]),
@@ -87,6 +89,7 @@ impl Args {
                 "-C" => args.folder = Some(value()?.into()),
                 "-f" => args.file = Some(value()?.into()),
                 "--in" => args.within = Some(value()?),
+                "--find" => args.find = Some(value()?),
                 "-h" | "--help" => args.names.insert(0, "help".into()),
                 flag if flag.starts_with('-') && flag.len() > 1 => args.flags.push(arg),
                 _ => args.names.push(arg),
@@ -104,6 +107,12 @@ impl Args {
         }
         if args.within.is_some() && args.command != "map" {
             return usage("--in は map に使う");
+        }
+        if args.find.is_some() && !matches!(args.command.as_str(), "map" | "show") {
+            return usage("--find は map と show に使う");
+        }
+        if args.find.as_deref() == Some("") {
+            return usage("--find の後に、探す文字を書く");
         }
         Ok(args)
     }
@@ -219,7 +228,7 @@ fn run(args: &Args) -> Result<Answer> {
             }
             0
         }
-        ("show", []) => return usage("show の後に ID を並べる"),
+        ("show", []) if args.find.is_none() => return usage("show の後に ID を並べる"),
         ("undo", [count]) => match count.parse() {
             Ok(count) if count > 0 => count,
             _ => return usage("undo の回数は 1 以上の数"),
@@ -244,12 +253,31 @@ fn run(args: &Args) -> Result<Answer> {
                 many => many.into(),
             };
             let new: Vec<Value> = done.new.iter().map(ids).collect();
-            let mut value = json!({"ok": 1, "rev": session.elements().rev, "new": new});
+            let mut value = json!({"ok": 1, "rev": done.rev, "new": new});
             if !done.packages.is_empty() {
                 value["pkg"] = done.packages.into();
             }
             if !done.warnings.is_empty() {
                 value["w"] = faults(&done.warnings);
+            }
+            if args.has("--commit") {
+                // 反映できなくても、編集は `temp` に残っている。
+                let (part, result, code) =
+                    match commit(session, &folder, &library, &machine, args.has("--build")) {
+                        Ok(Reflected::Done { files, pages, .. }) => {
+                            if let Some(pages) = pages {
+                                value["pages"] = pages.into();
+                            }
+                            ("files", files.into(), 0)
+                        }
+                        Ok(Reflected::Unbuilt(built)) => ("build", built, 4),
+                        Err(stop) => {
+                            let (error, code) = failure(&stop);
+                            ("commit", error, code)
+                        }
+                    };
+                value[part] = result;
+                return Ok(Answer { text: value.to_string(), code });
             }
             if args.has("--build") {
                 let (built, code) = match build(session, &machine) {
@@ -321,32 +349,57 @@ fn run(args: &Args) -> Result<Answer> {
             let rev = session.elements().rev;
             Answer::json(&json!({"ok": 1, "rev": rev, "steps": steps}))
         }
-        _ => {
-            let mut pages = None;
-            if args.has("--build") || session.desk.project.settings.commit_build {
-                session.verify(&library)?;
+        _ => match commit(session, &folder, &library, &machine, args.has("--build"))? {
+            Reflected::Done { session, files, pages } => {
                 let rev = session.elements().rev;
-                let (desk, built) = build(session, &machine)?;
-                if !built.ok {
-                    return Ok(Answer { text: view::built(&desk, &built).to_string(), code: 4 });
+                let mut value = json!({"ok": 1, "rev": rev, "files": files});
+                if let Some(pages) = pages {
+                    value["pages"] = pages.into();
                 }
-                pages = built.pages;
-                session = Session::open(&folder, &library)?;
-                // 組んでいる間は、ほかの `texed` を待たせていない。
-                if session.elements().rev != rev {
-                    let fault = Fault::new("stale", "組んでいる間に temp が変わった。やり直す");
-                    return Err(Failure::Refused(vec![fault]).into());
-                }
+                Answer::json(&value)
             }
-            let files = session.commit(&library)?;
-            let mut value = json!({"ok": 1, "rev": session.elements().rev, "files": files});
-            if let Some(pages) = pages {
-                value["pages"] = pages.into();
-            }
-            Answer::json(&value)
-        }
+            Reflected::Unbuilt(built) => return Ok(Answer { text: built.to_string(), code: 4 }),
+        },
     };
     Ok(answer)
+}
+
+enum Reflected {
+    Done {
+        session: Box<Session>,
+        files: Vec<String>,
+        pages: Option<usize>,
+    },
+    /// 組めなかったので、反映していない。中身はビルドの結果。
+    Unbuilt(Value),
+}
+
+/// 正本に反映する。`build` か文書の設定があれば、組めたときだけ。
+fn commit(
+    mut session: Session,
+    folder: &Path,
+    library: &Library,
+    machine: &Machine,
+    with_build: bool,
+) -> Result<Reflected> {
+    let mut pages = None;
+    if with_build || session.desk.project.settings.commit_build {
+        session.verify(library)?;
+        let draft = session.draft();
+        let (desk, built) = build(session, machine)?;
+        if !built.ok {
+            return Ok(Reflected::Unbuilt(view::built(&desk, &built)));
+        }
+        pages = built.pages;
+        session = Session::open(folder, library)?;
+        // 組んでいる間は、ほかの `texed` を待たせていない。
+        if session.draft() != draft {
+            let fault = Fault::new("stale", "組んでいる間に temp が変わった。やり直す");
+            return Err(Failure::Refused(vec![fault]).into());
+        }
+    }
+    let files = session.commit(library)?;
+    Ok(Reflected::Done { session: Box::new(session), files, pages })
 }
 
 /// `temp` のロックを放してから組む。
@@ -360,7 +413,9 @@ const GUIDE: &str = "\
 texed：TeX の文書を、行番号でなく ID で編集する。編集は temp にたまり、commit で正本に反映する
   map [種類…] [--in ID]  要素の一覧。種類は h p fig tab code eq flow list bib x ref
   show ID…               中身。見出しなら節の全部（--tex で表もソースのまま）
-  do [-f ファイル]       標準入力の JSON（操作1つか並び）を、まとめて検査して temp に書く。--build で組む
+  map・show --find 文字  その文字を含む要素だけ。ID を知らないときに使う
+  do [-f ファイル]       標準入力の JSON（操作1つか並び）を、まとめて検査して temp に書く
+     --build で組む。--commit で正本への反映まで行う
   check [-v]             いまの問題と、直し方の ID
   status / diff          temp で変わった要素／変わった行
   undo [回数] / reset    do を戻す／temp を捨てる

@@ -111,6 +111,35 @@ fn every_command_answers() {
 }
 
 #[test]
+fn finds_and_commits_in_one_call_each() {
+    let place = Place::with_main();
+    let main = place.doc().join("main.tex");
+    let (code, found) = place.texed(&["map", "--find", "First"], "");
+    assert_eq!((code, found.lines().count()), (0, 2), "{found}");
+    let id = found.lines().last().unwrap().split(' ').nth(1).unwrap().to_owned();
+    let list = place.json(&["map", "tab", "--find", "a & b", "--json"], "", 0);
+    assert_eq!(list["list"][0]["id"], "tab:t");
+    let (_, shown) = place.texed(&["show", "--find", "a & b"], "");
+    assert!(shown.starts_with("tab:t #"), "{shown}");
+    assert_eq!(place.json(&["map", "--find", "nothing"], "", 1)["err"][0]["code"], "none");
+
+    let op = json!({"op": "sub", "id": id, "from": "First", "to": "1st"}).to_string();
+    let done = place.json(&["do", "--commit"], &op, 0);
+    assert_eq!(done["files"], json!(["main.tex"]));
+    assert_eq!(fs::read_to_string(&main).unwrap(), MAIN.replace("First", "1st"));
+    let status = place.json(&["status"], "", 0);
+    assert_eq!((&status["steps"], &status["rev"]), (&json!(0), &done["rev"]));
+    // 検査で止まれば、正本も `temp` も変わらない。
+    place.json(&["do", "--commit"], r#"{"op":"del","id":"tab:t"}"#, 1);
+    assert_eq!(fs::read_to_string(&main).unwrap(), MAIN.replace("First", "1st"));
+    // 何も変わらないなら、履歴も残さない。
+    let history = || fs::read(place.doc().join(".texeditor/history/index.toml")).unwrap();
+    let before = history();
+    assert_eq!(place.json(&["commit"], "", 0)["files"], json!([]));
+    assert_eq!(history(), before);
+}
+
+#[test]
 fn failures_have_their_own_codes() {
     let place = Place::with_main();
     let refused = place.json(&["do"], r#"{"op":"del","id":"tab:t"}"#, 1);
@@ -127,6 +156,8 @@ fn failures_have_their_own_codes() {
         &["help", "what"],
         &["map", "-C"],
         &["status", "-f", "x"],
+        &["status", "--find", "x"],
+        &["map", "--find", ""],
     ] {
         place.json(args, "", 2);
     }
@@ -185,6 +216,12 @@ fn builds_decide_whether_to_commit() {
     assert_eq!(done["build"]["err"][0]["id"], id, "{text}");
     let before = fs::read(place.doc().join("main.tex")).unwrap();
     place.json(&["commit", "--build"], "", 4);
+    // 編集は残し、正本には反映しない。
+    let (code, text) = place.texed(&["do", "--build", "--commit"], good);
+    let done: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((code, &done["ok"], &done["build"]["ok"]), (4, &json!(1), &json!(0)), "{text}");
+    assert_eq!(fs::read(place.doc().join("main.tex")).unwrap(), before);
+    place.json(&["undo"], "", 0);
     // 設定でも、同じ条件にできる。
     fs::write(place.doc().join(".texeditor/project.toml"), "commit_build = true\n").unwrap();
     place.json(&["commit"], "", 4);

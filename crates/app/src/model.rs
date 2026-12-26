@@ -13,7 +13,7 @@ use te_core::document::Edit;
 use te_core::engine;
 use te_core::fixes::Context as Rules;
 use te_core::place;
-use te_core::project::{Project, SaveError, is_bibliography};
+use te_core::project::{Outside, Project, SaveError, is_bibliography};
 use te_core::rules::{Facts, Profile, Punctuation, Severity};
 use te_core::synctex::{self, Sync};
 use te_core::template::{Library, Package};
@@ -25,12 +25,15 @@ use crate::typeset::Typesetting;
 
 /// 入力が止まってから、索引と検査をやり直すまで。
 const QUIET: Duration = Duration::from_millis(250);
+const OUTSIDE: &str = "ほかのアプリがこの文書を変更しました";
 
 pub enum Event {
     /// 別の文書を開いた。
     Opened,
     /// 表示するファイルを変えた、または場所へ移った。
     Jump(Option<Range<usize>>),
+    /// ほかのアプリの変更を取り込んだ。カーソルの新しい位置。
+    Reloaded(usize),
     PdfChanged,
     /// 出力が終わった。置いた場所か、置けなかった理由。
     Exported(Result<PathBuf, String>),
@@ -165,6 +168,9 @@ impl Model {
                 self.load_template();
                 self.check();
                 self.unblock();
+                self.live.seen.clear();
+                self.live.told.clear();
+                self.live.look = None;
                 self.load_old_pdf(cx);
                 self.watch(cx);
                 self.remember();
@@ -700,6 +706,67 @@ impl Model {
         self.remember();
         cx.notify();
         true
+    }
+
+    /// 開いている文書のファイルを、ほかのアプリが変えていないかを見る。
+    pub fn look(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = &self.project else { return };
+        let (folder, watched) = (project.folder.clone(), project.watched());
+        let seen = self.live.seen.clone();
+        let work = cx.background_spawn(async move { watched.look(&seen) });
+        self.live.look = Some(cx.spawn(async move |this, cx| {
+            let (found, seen) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.project.as_ref().is_some_and(|project| project.folder == folder) {
+                    this.live.seen = seen;
+                    this.take_outside(found, cx);
+                }
+            });
+        }));
+    }
+
+    /// 保存していない変更がなければ、読み直して PDF も更新する。あれば、知らせるだけにする。
+    fn take_outside(&mut self, mut found: Vec<Outside>, cx: &mut Context<Self>) {
+        let Some(project) = &mut self.project else { return };
+        found.retain(|outside| project.is_outside(outside));
+        if found.is_empty() {
+            return;
+        }
+        if !project.modified().is_empty() {
+            // 閉じた知らせを、同じ変更で何度も出さない。
+            if self.live.told != found {
+                self.live.told = found;
+                self.say(OUTSIDE, cx);
+            }
+            return;
+        }
+        let mut cursor = None;
+        let mut taken = false;
+        for outside in &found {
+            let current = outside.path == self.current;
+            let at = project.take_outside(outside, if current { self.cursor } else { 0 });
+            taken |= at.is_some();
+            if at.is_none() {
+                log::error!("ほかのアプリの変更を読めない: {}", outside.path);
+            } else if current {
+                cursor = at;
+            }
+        }
+        if !taken {
+            return;
+        }
+        self.live.told.clear();
+        if self.notice.as_deref() == Some(OUTSIDE) {
+            self.notice = None;
+        }
+        self.forget_change();
+        self.check();
+        self.changed(cx);
+        if let Some(at) = cursor {
+            self.cursor = at;
+            cx.emit(Event::Reloaded(at));
+        }
+        cx.notify();
     }
 
     /// 出している PDF が、いまの本文から作ったものではない。

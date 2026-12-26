@@ -175,18 +175,18 @@ fn wide_tables(check: &mut Check<'_>, path: &str) {
         let from = environment
             .parent
             .map_or(environment.span.start, |parent| index.environments[parent].body.start);
-        let shrunk = index.tokens.iter().any(|token| {
-            from <= token.start
-                && token.start < environment.span.start
-                && matches!(
-                    &text[token.span()],
-                    "\\small"
-                        | "\\footnotesize"
-                        | "\\scriptsize"
-                        | "\\tiny"
-                        | "\\resizebox"
-                        | "\\scalebox"
-                )
+        let first = index.tokens.partition_point(|token| token.start < from);
+        let near = index.tokens[first..].iter();
+        let shrunk = near.take_while(|token| token.start < environment.span.start).any(|token| {
+            matches!(
+                &text[token.span()],
+                "\\small"
+                    | "\\footnotesize"
+                    | "\\scriptsize"
+                    | "\\tiny"
+                    | "\\resizebox"
+                    | "\\scalebox"
+            )
         });
         let turned = index.ancestor(environment.parent, |name| {
             name.contains("landscape") || name.contains("sideways")

@@ -236,6 +236,10 @@ impl Editor {
                 this.goal = None;
                 this.reveal = Some(true);
                 this.moved(window, cx);
+            } else if let Event::Reloaded(at) = event {
+                this.composing = None;
+                this.goal = None;
+                this.go(*at, false, window, cx);
             }
         });
         let changes = cx.observe(&model, |this, _, cx| {

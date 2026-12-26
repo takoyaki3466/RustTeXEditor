@@ -69,7 +69,7 @@ impl Preview {
                 this.images.clear();
                 cx.notify();
             }
-            Event::Jump(_) | Event::Exported(_) => {}
+            Event::Jump(_) | Event::Reloaded(_) | Event::Exported(_) => {}
             Event::Reveal(place) => {
                 this.target = Some(*place);
                 this.marked = Some(*place);

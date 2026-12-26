@@ -152,10 +152,15 @@ pub(crate) fn lock(path: &Path, patience: Duration) -> Result<File, Failure> {
     }
 }
 
+/// 中身が壊れているときの失敗。読み書きそのものの失敗と分ける。
+fn broken(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
 fn read_toml<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> io::Result<T> {
     match fs::read_to_string(path) {
         Ok(text) => toml::from_str(&text)
-            .map_err(|_| io::Error::other("temp の記録が壊れています。reset で捨ててください")),
+            .map_err(|_| broken("temp の記録が壊れています。reset で捨ててください")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         Err(error) => Err(error),
     }
@@ -178,11 +183,15 @@ fn store(folder: &Path, bytes: &[u8]) -> io::Result<String> {
 }
 
 fn fetch(folder: &Path, name: &str) -> io::Result<Vec<u8>> {
-    let broken = || io::Error::other("temp の中身が壊れています。reset で捨ててください");
+    let broken = || broken("temp の中身が壊れています。reset で捨ててください");
     if name.len() != 64 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(broken());
     }
-    let bytes = fs::read(folder.join("objects").join(name)).map_err(|_| broken())?;
+    let bytes =
+        fs::read(folder.join("objects").join(name)).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => broken(),
+            _ => error,
+        })?;
     if hex(&digest(&bytes)) == name { Ok(bytes) } else { Err(broken()) }
 }
 
@@ -215,6 +224,7 @@ impl Session {
     /// `library` はテンプレートの置き場所。
     pub fn open(project: &Path, library: &Library) -> Result<Self, Failure> {
         let mut project = Self::start(project)?;
+        recover(&project.0, &project.1)?;
         let folder = project.1.clone();
         let state: State = read_toml(&folder.join(STATE))?;
         let mut opened = Project::open(&project.0)?;
@@ -266,13 +276,17 @@ impl Session {
         real(&project.join(DATA))?;
         real(&folder)?;
         let lock = lock(&folder.join("lock"), PATIENCE)?;
-        recover(&project, &folder)?;
         Ok((project, folder, Some(lock)))
     }
 
     /// `temp` を捨てる。記録が壊れていても使える。
     pub fn reset(project: &Path) -> Result<(), Failure> {
-        let (_, folder, _lock) = Self::start(project)?;
+        let (project, folder, _lock) = Self::start(project)?;
+        match recover(&project, &folder) {
+            // 戻すための控えが壊れていれば、残しておいても使えない。
+            Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error.into()),
+            _ => {}
+        }
         clear(&folder)?;
         Ok(())
     }
@@ -283,6 +297,11 @@ impl Session {
 
     pub fn is_empty(&self) -> bool {
         self.state.step.is_empty()
+    }
+
+    /// `temp` の状態を表す名前。文書のどのファイルが変わっても、変わる。
+    pub fn draft(&self) -> String {
+        format!("{:?}", self.state)
     }
 
     /// `temp` にたまっている `do` の数。
@@ -324,7 +343,7 @@ impl Session {
         if ops.iter().any(|op| op.get("op").and_then(Value::as_str) == Some("fix")) {
             self.measure();
         }
-        let before = self.desk.check();
+        let (start, before) = self.desk.survey();
         let bytes = |desk: &Desk, path: &str| -> Result<Vec<u8>, Failure> {
             let document = desk.project.document(path);
             let bytes = document.and_then(|document| document.to_bytes().ok());
@@ -337,8 +356,8 @@ impl Session {
             let revision = self.desk.project.document(path).map(|document| document.revision());
             old.insert(path.clone(), (revision, bytes(&self.desk, path)?));
         }
-        let done =
-            operations::run(&mut self.desk, ops, &before, moved).map_err(Failure::Refused)?;
+        let done = operations::run(&mut self.desk, ops, start, &before, moved)
+            .map_err(Failure::Refused)?;
         let mut step = Step { ops: text.to_owned(), moved: done.moved.clone(), file: Vec::new() };
         for (path, (revision, old)) in &old {
             let now = self.desk.project.document(path).map(|document| document.revision());
@@ -347,11 +366,15 @@ impl Session {
             }
             let new = bytes(&self.desk, path)?;
             if new != *old {
-                step.file.push(Changed {
-                    path: path.clone(),
-                    before: store(&self.folder, old)?,
-                    after: store(&self.folder, &new)?,
+                // 書き終わるのを待つ時間が長いので、2つを同時に書く。
+                let folder = &self.folder;
+                let (before, after) = std::thread::scope(|scope| {
+                    let after = scope.spawn(|| store(folder, &new));
+                    let before = store(folder, old);
+                    let failed = |_| Err(io::Error::other("temp に書けません"));
+                    (before, after.join().unwrap_or_else(failed))
                 });
+                step.file.push(Changed { path: path.clone(), before: before?, after: after? });
             }
         }
         Ok((step, done))
@@ -480,8 +503,12 @@ impl Session {
     /// 反映してよいか。正本が変わっていないことと、始まりから問題が増えていないことを確かめる。
     pub fn verify(&self, library: &Library) -> Result<Vec<Fault>, Failure> {
         self.whole()?;
-        let before = self.original(library)?.check();
-        let after = self.desk.check();
+        let (before, after) = std::thread::scope(|scope| {
+            let after = scope.spawn(|| self.desk.check());
+            let before = self.original(library).map(|original| original.check());
+            let after = after.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            before.map(|before| (before, after))
+        })?;
         let fault = |found: &Diagnostic| Fault {
             i: None,
             code: found.rule.clone(),
@@ -502,6 +529,12 @@ impl Session {
     pub fn commit(&mut self, library: &Library) -> Result<Vec<String>, Failure> {
         self.verify(library)?;
         let files = self.state.files();
+        if files.values().all(|(base, now)| base == now) {
+            // 何も変わらないなら、書かず、履歴にも残さない。
+            self.state = State::default();
+            clear(&self.folder)?;
+            return Ok(Vec::new());
+        }
         let mut journal = Journal::default();
         let mut before = Vec::new();
         for (path, (base, now)) in &files {

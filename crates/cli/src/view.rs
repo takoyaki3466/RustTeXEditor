@@ -25,6 +25,17 @@ fn find(session: &Session, all: &Elements, id: &str) -> Result<usize> {
     })
 }
 
+/// その文字をソースに含む要素だけを残す。
+fn holding(session: &Session, all: &Elements, chosen: &mut Vec<usize>, text: &str) -> Result<()> {
+    let project = &session.desk.project;
+    chosen.retain(|number| elements::source(project, &all.list[*number]).contains(text));
+    if chosen.is_empty() {
+        let fault = Fault::new("none", "この文字を含む要素がない");
+        return Err(Failure::Refused(vec![fault]).into());
+    }
+    Ok(())
+}
+
 /// 見出しと、その中にある要素。
 fn inside(all: &Elements, heading: usize) -> Vec<usize> {
     let level = all.list[heading].level;
@@ -47,7 +58,7 @@ fn name(element: &Element) -> String {
 pub fn map(session: &Session, args: &Args) -> Result<Answer> {
     let all = session.elements();
     let project = &session.desk.project;
-    let chosen: Vec<usize> = match &args.within {
+    let mut chosen: Vec<usize> = match &args.within {
         Some(id) => {
             let number = find(session, &all, id)?;
             if all.list[number].kind == Kind::Heading { inside(&all, number) } else { vec![number] }
@@ -55,9 +66,13 @@ pub fn map(session: &Session, args: &Args) -> Result<Answer> {
         None => (0..all.list.len()).collect(),
     };
     let kinds: Vec<Kind> = args.names.iter().filter_map(|name| Kind::parse(name)).collect();
-    let brief = args.names.is_empty();
-    let shown = |kind: Kind| {
-        if brief { !matches!(kind, Kind::Paragraph | Kind::Other) } else { kinds.contains(&kind) }
+    if let Some(text) = &args.find {
+        holding(session, &all, &mut chosen, text)?;
+    }
+    let brief = args.names.is_empty() && args.find.is_none();
+    let shown = |kind: Kind| match brief {
+        true => !matches!(kind, Kind::Paragraph | Kind::Other),
+        false => args.names.is_empty() || kinds.contains(&kind),
     };
     let found = session.desk.check();
     let errors = found.iter().filter(|problem| gate::stops(problem)).count();
@@ -171,6 +186,12 @@ pub fn show(session: &Session, args: &Args) -> Result<Answer> {
                 chosen.push(number);
             }
         }
+    }
+    if let Some(text) = &args.find {
+        if args.names.is_empty() {
+            chosen = (0..all.list.len()).collect();
+        }
+        holding(session, &all, &mut chosen, text)?;
     }
     let hash = |element: &Element| elements::short(&[elements::source(project, element)], 5);
     if args.has("--json") {

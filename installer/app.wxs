@@ -25,9 +25,22 @@
                         Icon="app.ico" />
               <RegistryValue Root="HKCU" Key="Software\RustTexEditor" Name="Installed"
                              Type="integer" Value="1" KeyPath="yes" />
+              <File Id="Cli" Source="target\release\texed.exe" />
+              <File Id="CliGuide" Source="docs\CLI.md" />
               <RemoveFolder Id="RemoveApp" Directory="INSTALLFOLDER" On="uninstall" />
               <RemoveFolder Id="RemovePrograms" Directory="Programs" On="uninstall" />
             </Component>
+            <Directory Id="Agents" Name="agents">
+              <Directory Id="AgentsTexed" Name="texed">
+                <Component Id="Skill" Guid="8B0E5D1C-3F7A-4C52-9D0B-6A41E2C97F35" Win64="yes">
+                  <File Id="SkillFile" Source="agents\texed\SKILL.md" />
+                  <RegistryValue Root="HKCU" Key="Software\RustTexEditor" Name="Skill"
+                                 Type="integer" Value="1" KeyPath="yes" />
+                  <RemoveFolder Id="RemoveSkill" Directory="AgentsTexed" On="uninstall" />
+                  <RemoveFolder Id="RemoveAgents" Directory="Agents" On="uninstall" />
+                </Component>
+              </Directory>
+            </Directory>
           </Directory>
         </Directory>
       </Directory>
@@ -36,6 +49,7 @@
 
     <Feature Id="Main" Level="1">
       <ComponentRef Id="App" />
+      <ComponentRef Id="Skill" />
       <ComponentGroupRef Id="Templates" />
     </Feature>
 

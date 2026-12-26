@@ -5,6 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -84,6 +85,67 @@ pub struct Project {
     pub unreadable: Vec<String>,
     syntax: Syntax,
     group: u64,
+}
+
+/// 開いているファイルが、読んだ後に変わったかを調べるもの。画面とは別のスレッドで使う。
+pub struct Watched {
+    folder: PathBuf,
+    files: Vec<(String, [u8; 32])>,
+}
+
+/// 前に見たときの、大きさと更新時刻。
+pub type Stamps = BTreeMap<String, (u64, Option<SystemTime>)>;
+
+/// ほかのアプリが変えたファイル。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outside {
+    pub path: String,
+    pub bytes: Vec<u8>,
+    /// 読んだときの内容。調べている間に保存したものと見分ける。
+    known: [u8; 32],
+}
+
+impl Watched {
+    fn stamps(&self) -> Stamps {
+        let stamp = |(path, _): &(String, [u8; 32])| {
+            let data = fs::metadata(self.folder.join(path)).ok()?;
+            Some((path.clone(), (data.len(), data.modified().ok())))
+        };
+        self.files.iter().filter_map(stamp).collect()
+    }
+
+    /// 大きさか時刻が `seen` と違うファイルだけを読む。変わったものと、次に渡す `seen` を返す。
+    /// 変わったものは、取り込むまで何度でも見つかるように、`seen` に入れない。
+    pub fn look(&self, seen: &Stamps) -> (Vec<Outside>, Stamps) {
+        let mut now = self.stamps();
+        let mut found = Vec::new();
+        for (path, known) in &self.files {
+            if !now.contains_key(path) || now.get(path) == seen.get(path) {
+                continue;
+            }
+            match fs::read(self.folder.join(path)) {
+                Ok(bytes) if digest(&bytes) == *known => {}
+                Ok(bytes) => found.push(Outside { path: path.clone(), bytes, known: *known }),
+                Err(_) => {
+                    now.remove(path);
+                }
+            }
+        }
+        if !found.is_empty() {
+            // 書いている途中のものは、次に見る。
+            std::thread::sleep(Duration::from_millis(100));
+            let after = self.stamps();
+            for outside in &found {
+                now.remove(&outside.path);
+            }
+            let steady = |outside: &Outside| {
+                let size = after.get(&outside.path).map(|(size, _)| *size);
+                size == Some(outside.bytes.len() as u64)
+            };
+            found.retain(steady);
+        }
+        (found, now)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,9 +275,52 @@ impl Project {
         if known.is_some_and(|file| file.document.is_modified() || file.disk == digest(&bytes)) {
             return;
         }
+        if known.is_some() {
+            self.refill(path, &bytes, 0);
+            return;
+        }
         let Detected::Certain(encoding) = encoding::detect(&bytes) else { return };
         let Some(text) = encoding.decode(&bytes) else { return };
         self.keep(path, text, encoding, &bytes);
+    }
+
+    /// 開いているファイルを、ディスクの新しい内容に合わせる。`at` のあった行の位置を返す。
+    fn refill(&mut self, path: &str, bytes: &[u8], at: usize) -> Option<usize> {
+        let saved = self.settings.encodings.contains_key(path);
+        let file = self.files.get_mut(path)?;
+        let encoding = match encoding::detect(bytes) {
+            // 半角だけなら、どの文字コードでも同じ。いまのものを保つ。
+            Detected::Certain(found)
+                if !saved && !(found == Encoding::Utf8 && bytes.is_ascii()) =>
+            {
+                found
+            }
+            _ => file.document.encoding(),
+        };
+        let text = encoding.decode(bytes)?;
+        let at = file.document.reload(&text, encoding, at);
+        file.disk = digest(bytes);
+        Some(at)
+    }
+
+    /// ほかのアプリの変更を調べるもの。
+    pub fn watched(&self) -> Watched {
+        let files = self.files.iter().map(|(path, file)| (path.clone(), file.disk)).collect();
+        Watched { folder: self.folder.clone(), files }
+    }
+
+    /// 調べている間に、こちらで保存したものではないか。
+    pub fn is_outside(&self, found: &Outside) -> bool {
+        self.disk(&found.path) == Some(found.known)
+    }
+
+    /// ほかのアプリの変更を取り込む。ここで変えたまま保存していないファイルと、読めないものには
+    /// 触れない。`at` のあった行の位置を返す。
+    pub fn take_outside(&mut self, found: &Outside, at: usize) -> Option<usize> {
+        if self.document(&found.path)?.is_modified() || !self.is_outside(found) {
+            return None;
+        }
+        self.refill(&found.path, &found.bytes, at)
     }
 
     fn keep(&mut self, path: &str, text: String, encoding: Encoding, bytes: &[u8]) {
@@ -230,12 +335,21 @@ impl Project {
         self.files.get(path).map(|file| file.disk)
     }
 
-    /// 開いているファイルの本文を、同じ文字コードの `bytes` に取り替える。ディスクには触れない。
+    /// 開いているファイルの本文を `bytes` に取り替える。ディスクには触れない。
+    /// ディスクの文字コードが後から変わっていても、前の文字コードで読む。
     pub fn overlay(&mut self, path: &str, bytes: &[u8]) -> io::Result<()> {
         let missing = || io::Error::other(format!("「{path}」がありません"));
         let file = self.files.get(path).ok_or_else(missing)?;
         let (encoding, disk) = (file.document.encoding(), file.disk);
-        let text = encoding.decode(bytes).ok_or_else(missing)?;
+        let others = match encoding::detect(bytes) {
+            Detected::Certain(found) => vec![found],
+            Detected::Ambiguous(found) => found,
+            Detected::Unknown => Vec::new(),
+        };
+        let (encoding, text) = std::iter::once(encoding)
+            .chain(others)
+            .find_map(|encoding| Some((encoding, encoding.decode(bytes)?)))
+            .ok_or_else(|| io::Error::other(format!("「{path}」の文字コードを読めません")))?;
         self.keep(path, text, encoding, bytes);
         if let Some(file) = self.files.get_mut(path) {
             file.disk = disk;
@@ -580,7 +694,7 @@ impl Project {
         self.group += 1;
         for (path, edits) in &edits {
             let file = self.files.get(path).ok_or(EditError::BadRange)?;
-            file.document.preview(edits, 0..file.document.text().len())?;
+            file.document.trial(edits, 0..file.document.text().len())?;
         }
         for (path, edits) in edits {
             if let Some(file) = self.files.get_mut(&path) {
@@ -866,6 +980,39 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn takes_changes_made_by_other_programs() {
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("目的\n本文\n");
+        let folder = Folder::new(&[("main.tex", &sjis), ("b.tex", b"b\n")]);
+        let mut project = Project::open(&folder.0).unwrap();
+        let (found, seen) = project.watched().look(&Stamps::new());
+        assert!(found.is_empty() && seen.len() == 2);
+        assert_eq!(project.watched().look(&seen), (Vec::new(), seen.clone()));
+
+        let (new, _, _) = encoding_rs::SHIFT_JIS.encode("足した行\n目的\n本文\n");
+        fs::write(folder.0.join("main.tex"), &new).unwrap();
+        let (found, later) = project.watched().look(&seen);
+        assert_eq!(found.len(), 1);
+        // 取り込むまで、何度でも見つかる。
+        assert_eq!(project.watched().look(&later).0, found);
+        // 保存していない変更があれば、触れない。
+        project.document_mut("main.tex").unwrap().apply(vec![Edit::insert(0, "x")], "x").unwrap();
+        assert_eq!(project.take_outside(&found[0], 0), None);
+        assert!(project.document("main.tex").unwrap().text().starts_with('x'));
+        project.undo("main.tex");
+        let at = "目的\n".len();
+        let moved = project.take_outside(&found[0], at).unwrap();
+        let document = project.document("main.tex").unwrap();
+        assert_eq!(&document.text()[moved..], "本文\n");
+        assert_eq!(document.to_bytes().unwrap(), new.as_ref());
+        assert!(project.modified().is_empty());
+        // 取り込んだ後は、そのまま保存できる。
+        project.save("main.tex", false).unwrap();
+        // 古い結果は使わない。
+        assert_eq!(project.take_outside(&found[0], 0), None);
+        assert!(project.watched().look(&later).0.is_empty());
+    }
 
     /// 終わると消える作業フォルダ。
     pub(crate) struct Folder(pub PathBuf);

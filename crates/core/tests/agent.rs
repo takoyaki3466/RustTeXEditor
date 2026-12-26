@@ -11,6 +11,37 @@ use te_core::project::{digest, hex};
 use te_core::session::{Failure, Session};
 use te_core::template::Library;
 
+/// 正本の文字コードが外で変わっても、`temp` を失わず、やり直せる。
+#[test]
+fn a_new_encoding_outside_can_be_rebased() {
+    let text = wrap("最初の段落の文章です。\n\n次の段落です。\n");
+    let old = te_core::encoding::Encoding::ShiftJis.encode(&text).unwrap();
+    let doc = Doc::new(&[("main.tex", &old)]);
+    let id = doc.id("最初");
+    doc.run(&format!(r#"{{"op":"sub","id":"{id}","from":"最初","to":"はじめ"}}"#)).unwrap();
+    fs::write(doc.0.join("main.tex"), &text).unwrap();
+    assert!(doc.text().contains("はじめの段落"));
+    assert!(!doc.open().diff().unwrap().is_empty());
+    let mut session = doc.open();
+    assert!(matches!(session.commit(&library()), Err(Failure::Conflict(_))));
+    session.rebase(&library()).unwrap();
+    session.commit(&library()).unwrap();
+    assert_eq!(doc.disk(), text.replace("最初", "はじめ").as_bytes());
+}
+
+/// 反映の記録が壊れていても、`reset` で使えるようになる。
+#[test]
+fn reset_works_with_a_broken_journal() {
+    let doc = Doc::body("a\n");
+    drop(doc.open());
+    let before = doc.disk();
+    fs::write(doc.0.join(".texeditor/temp/commit.toml"), "[[[").unwrap();
+    assert!(matches!(Session::open(&doc.0, &library()), Err(Failure::Io(_))));
+    Session::reset(&doc.0).unwrap();
+    doc.open();
+    assert_eq!(doc.disk(), before);
+}
+
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
 struct Doc(PathBuf);

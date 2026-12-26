@@ -1258,6 +1258,71 @@ async fn input(driver: &Driver, folder: &Path, cx: &mut AsyncApp) {
     complete(driver, cx).await;
 }
 
+/// ほかのアプリが文書を変えたときの読み直し。
+async fn reload(driver: &Driver, folder: &Path, tex: bool, cx: &mut AsyncApp) {
+    let root = folder.join("文書/main.tex");
+    let file = folder.join("文書/report.tex");
+    pause(cx, 400).await;
+    driver.model(cx, |model, cx| model.open(&root, cx));
+    driver.key("escape", cx);
+    if tex {
+        driver.build(cx).await;
+    }
+    let run = |cx: &mut AsyncApp| {
+        driver.model(cx, |model, _| model.built.as_ref().map_or(0, |built| built.run))
+    };
+    let here = |cx: &mut AsyncApp| {
+        driver.model(cx, |model, _| {
+            let document = model.project.as_ref().unwrap().document(&model.current).unwrap();
+            document.line(document.line_of(model.cursor)).to_owned()
+        })
+    };
+    let notice = |cx: &mut AsyncApp| driver.model(cx, |model, _| model.notice.clone());
+    let changed = Some("ほかのアプリがこの文書を変更しました".to_owned());
+    driver.go("枚数が少ないときは", cx);
+    pause(cx, 300).await;
+    let (first, line) = (run(cx), here(cx));
+    let old = std::fs::read_to_string(&file).unwrap();
+    let new = old.replace("\\section{目的}\n", "\\section{目的}\n外で足した文．\n\n");
+    std::fs::write(&file, &new).unwrap();
+    until("外での変更を読み直す", 20, cx, |cx| driver.text("report.tex", cx) == new).await;
+    pause(cx, 300).await;
+    assert_eq!(here(cx), line, "カーソルの行が動いた");
+    assert_eq!(notice(cx), None);
+    if tex {
+        until("PDF も更新される", 60, cx, |cx| {
+            run(cx) > first
+                && driver.model(cx, |model, _| !model.is_building() && !model.is_stale())
+        })
+        .await;
+    }
+    driver.shot("20a-reloaded", cx).await;
+    // 読み直した後も、続けて入力できる。
+    driver.key("a", cx);
+    let typed = driver.text("report.tex", cx);
+    assert_eq!(typed.len(), new.len() + 1);
+    assert!(here(cx).contains('a'), "別の行に入った");
+
+    // 保存していない変更があれば、知らせるだけで、どちらも変えない。
+    std::fs::write(&file, &old).unwrap();
+    until("外での変更を知らせる", 20, cx, |cx| notice(cx) == changed).await;
+    driver.shot("20b-outside", cx).await;
+    assert_eq!(driver.text("report.tex", cx), typed);
+    driver.key("ctrl-s", cx);
+    pause(cx, 300).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), old, "外の変更を上書きした");
+    // 閉じた知らせは、同じ変更では出さない。
+    driver.model(cx, |model, _| model.notice = None);
+    pause(cx, 5000).await;
+    assert_eq!(notice(cx), None);
+    // 自分の変更を取り消せば、読み直す。
+    driver.model(cx, |model, cx| model.undo(false, cx));
+    until("取り消した後に読み直す", 20, cx, |cx| driver.text("report.tex", cx) == old).await;
+    // 読み直す前にも戻せる。
+    driver.model(cx, |model, cx| model.undo(false, cx));
+    assert_eq!(driver.text("report.tex", cx), new);
+}
+
 async fn find(driver: &Driver, cx: &mut AsyncApp) {
     let before = (driver.text("report.tex", cx), driver.text("main.tex", cx));
     let state = |cx: &mut AsyncApp| driver.with(cx, |root, _, cx| root.find_state(cx));
@@ -1648,8 +1713,8 @@ async fn complete(driver: &Driver, cx: &mut AsyncApp) {
     driver.model(cx, |model, cx| model.edit(all, false, cx));
 }
 
-const PARTS: [&str; 10] =
-    ["main", "new", "image", "input", "math", "flow", "live", "export", "fix", "kits"];
+const PARTS: [&str; 11] =
+    ["main", "new", "image", "input", "math", "flow", "live", "export", "fix", "kits", "reload"];
 
 fn main() {
     let part = std::env::var("TE_PART").unwrap_or_default();
@@ -1716,6 +1781,8 @@ fn main() {
                 image(&driver, &folder, tex, cx).await;
             } else if part == "input" {
                 input(&driver, &folder, cx).await;
+            } else if part == "reload" {
+                reload(&driver, &folder, tex, cx).await;
             } else if part == "flow" {
                 flow(&driver, &folder, tex, cx).await;
             } else if part == "math" {
